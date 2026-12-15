@@ -580,7 +580,9 @@ class HunyuanPaintPipeline(StableDiffusionPipeline):
         # Here we concatenate the unconditional and text embeddings into a single batch
         # to avoid doing two forward passes
         if (self.do_classifier_free_guidance) and (not self.is_turbo):
-            prompt_embeds = torch.cat([negative_prompt_embeds, prompt_embeds])
+            # Fork fix: negative embeds can be on CPU under CPU offload
+            # (encode_prompt only moves prompt_embeds here); align devices.
+            prompt_embeds = torch.cat([negative_prompt_embeds.to(device), prompt_embeds.to(device)])
 
         if ip_adapter_image is not None or ip_adapter_image_embeds is not None:
             image_embeds = self.prepare_ip_adapter_image_embeds(
