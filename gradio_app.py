@@ -11,10 +11,21 @@
 # optimizer states), machine-learning model code, inference-enabling code, training-enabling code,
 # fine-tuning enabling code and other elements of the foregoing made publicly available
 # by Tencent in accordance with TENCENT HUNYUAN COMMUNITY LICENSE AGREEMENT.
+#
+# Multi-view support for Hunyuan3D-2 gradio_app.py
+#
+# - New --enable_mv flag: shows the MultiView tab (front/back/left/right)
+#   alongside the existing single-image/text tabs in one process.
+# - Multi-view generation uses a second Hunyuan3D-2mv shape pipeline
+#   (examples/shape_gen_multiview.py), loaded lazily on first use.
+# - Pure --model_path ...2mv launches keep upstream behaviour.
+# - Fixes a latent KeyError when the front view is omitted.
 
 import os
 import random
 import shutil
+import threading
+import gc
 import time
 from glob import glob
 from pathlib import Path
@@ -31,6 +42,143 @@ from hy3dgen.shapegen.utils import logger
 
 MAX_SEED = int(1e7)
 
+# --- Optional multi-view shape pipeline (see --enable_mv) ----------
+# Loaded lazily on first multi-view generation, so the default
+# single-view launch pays no download/VRAM until multi-view is used.
+# In pure multi-view mode (--model_path ...2mv) i23d_worker already IS
+# the mv pipeline and this stays None.
+mv_worker = None
+mv_worker_lock = threading.Lock()
+
+# Shape pipelines are swapped, never both resident: the single-view and
+# multi-view DiTs (plus texgen) together blew past 31 GB RSS. Loading
+# the other pipeline first unloads this one and trims freed arenas back
+# to the OS (CPython/glibc otherwise retain them indefinitely).
+i23d_worker = None
+
+
+def _release_memory():
+    gc.collect()
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+def _unload_shape_worker(name):
+    worker = globals().get(name)
+    if worker is None:
+        return
+    globals()[name] = None
+    del worker
+    _release_memory()
+
+
+def get_i23d_worker():
+    """Return the single-view shape pipeline, reloading it if swapped out."""
+    global i23d_worker
+    if i23d_worker is not None:
+        return i23d_worker
+    with mv_worker_lock:
+        if i23d_worker is not None:
+            return i23d_worker
+        launch = globals().get('args')
+        print(f"Loading single-view shape pipeline {launch.model_path}/{launch.subfolder} "
+              f"(reloading after multi-view use)...")
+        i23d_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+            launch.model_path,
+            subfolder=launch.subfolder,
+            use_safetensors=True,
+            device=launch.device,
+        )
+        if launch.enable_flashvdm:
+            mc_algo = 'mc' if launch.device in ['cpu', 'mps'] else launch.mc_algo
+            i23d_worker.enable_flashvdm(mc_algo=mc_algo)
+        if launch.compile:
+            i23d_worker.compile()
+        return i23d_worker
+
+
+def get_mv_worker():
+    """Return the lazily-loaded Hunyuan3D-2mv shape pipeline."""
+    global mv_worker
+    if mv_worker is not None:
+        return mv_worker
+    with mv_worker_lock:
+        if mv_worker is not None:
+            return mv_worker
+        launch = globals().get('args')
+        mv_model_path = getattr(launch, 'mv_model_path', 'tencent/Hunyuan3D-2mv')
+        mv_subfolder = getattr(launch, 'mv_subfolder', 'hunyuan3d-dit-v2-mv')
+        print(f'Loading multi-view shape pipeline {mv_model_path}/{mv_subfolder} '
+              f'(first multi-view generation only; may download weights)...')
+        try:
+            mv_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                mv_model_path,
+                subfolder=mv_subfolder,
+                variant='fp16',
+                use_safetensors=True,
+                device=getattr(launch, 'device', 'cuda'),
+            )
+        except Exception:
+            mv_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+                mv_model_path,
+                subfolder=mv_subfolder,
+                use_safetensors=True,
+                device=getattr(launch, 'device', 'cuda'),
+            )
+        if getattr(launch, 'enable_flashvdm', False):
+            mc_algo = 'mc' if getattr(launch, 'device', 'cuda') in ['cpu', 'mps'] else getattr(launch, 'mc_algo', 'mc')
+            mv_worker.enable_flashvdm(mc_algo=mc_algo)
+        if getattr(launch, 'low_vram_mode', False):
+            try:
+                mv_worker.components = {
+                    'conditioner': mv_worker.conditioner,
+                    'model': mv_worker.model,
+                    'vae': mv_worker.vae,
+                    'scheduler': mv_worker.scheduler,
+                    'image_processor': mv_worker.image_processor,
+                }
+                #mv_worker.enable_model_cpu_offload()
+            except Exception as e:
+                print(f'Warning: could not enable cpu offload for mv pipeline: {e}')
+        return mv_worker
+
+
+texgen_worker = None
+
+
+def get_texgen_worker():
+    """Return the paint pipeline, loading it lazily after shape unload."""
+    global texgen_worker
+    if texgen_worker is not None:
+        return texgen_worker
+    with mv_worker_lock:
+        if texgen_worker is not None:
+            return texgen_worker
+        launch = globals().get('args')
+        if getattr(launch, 'disable_tex', False):
+            raise gr.Error("Texture generation is disabled (--disable_tex).")
+        from hy3dgen.texgen import Hunyuan3DPaintPipeline
+        print(f"Loading texture pipeline {launch.texgen_model_path} "
+              f"(first textured generation only)...")
+        try:
+            texgen_worker = Hunyuan3DPaintPipeline.from_pretrained(launch.texgen_model_path)
+        except Exception as e:
+            raise gr.Error(f"Failed to load texture generator: {e}")
+        if getattr(launch, 'low_vram_mode', False):
+            texgen_worker.enable_model_cpu_offload()
+        return texgen_worker
+
+
+def _mv_enabled():
+    return bool(globals().get('MV_MODE')) or bool(globals().get('ENABLE_MV'))
 
 def get_example_img_list():
     print('Loading example img list ...')
@@ -147,10 +295,14 @@ def _gen_shape(
     num_chunks=200000,
     randomize_seed: bool = False,
 ):
-    if not MV_MODE and image is None and caption is None:
-        raise gr.Error("Please provide either a caption or an image.")
-    if MV_MODE:
-        if mv_image_front is None and mv_image_back is None and mv_image_left is None and mv_image_right is None:
+
+    mv_used = any(v is not None for v in (mv_image_front, mv_image_back, mv_image_left, mv_image_right))
+    if mv_used and not _mv_enabled():
+        raise gr.Error("Multi-view needs --enable_mv (or launch with --model_path tencent/Hunyuan3D-2mv).")
+    if not mv_used and not MV_MODE and image is None and caption is None:
+        raise gr.Error("Please provide either a caption or an image, or use the MultiView tab.")
+    if mv_used or MV_MODE:
+        if not mv_used:
             raise gr.Error("Please provide at least one view image.")
         image = {}
         if mv_image_front:
@@ -169,7 +321,8 @@ def _gen_shape(
     save_folder = gen_save_folder()
     stats = {
         'model': {
-            'shapegen': f'{args.model_path}/{args.subfolder}',
+            'shapegen': (f"{args.mv_model_path}/{args.mv_subfolder}" if mv_used and not MV_MODE
+                         else f'{args.model_path}/{args.subfolder}'),
             'texgen': f'{args.texgen_model_path}',
         },
         'params': {
@@ -194,7 +347,7 @@ def _gen_shape(
 
     # remove disk io to make responding faster, uncomment at your will.
     # image.save(os.path.join(save_folder, 'input.png'))
-    if MV_MODE:
+    if mv_used or MV_MODE:
         start_time = time.time()
         for k, v in image.items():
             if check_box_rembg or v.mode == "RGB":
@@ -215,7 +368,16 @@ def _gen_shape(
 
     generator = torch.Generator()
     generator = generator.manual_seed(int(seed))
-    outputs = i23d_worker(
+    _unload_shape_worker('texgen_worker')
+    if MV_MODE:
+        shape_worker = get_i23d_worker()  # startup pipeline IS the mv one here
+    elif mv_used:
+        _unload_shape_worker('i23d_worker')
+        shape_worker = get_mv_worker()
+    else:
+        _unload_shape_worker('mv_worker')
+        shape_worker = get_i23d_worker()
+    outputs = shape_worker(
         image=image,
         num_inference_steps=steps,
         guidance_scale=guidance_scale,
@@ -226,6 +388,7 @@ def _gen_shape(
     )
     time_meta['shape generation'] = time.time() - start_time
     logger.info("---Shape generation takes %s seconds ---" % (time.time() - start_time))
+    _release_memory()  # drop sampling caches before export/texgen
 
     tmp_start = time.time()
     mesh = export_to_trimesh(outputs)[0]
@@ -235,7 +398,7 @@ def _gen_shape(
     stats['number_of_vertices'] = mesh.vertices.shape[0]
 
     stats['time'] = time_meta
-    main_image = image if not MV_MODE else image['front']
+    main_image = image if not (mv_used or MV_MODE) else image.get('front') or next(iter(image.values()))
     return mesh, main_image, save_folder, stats, seed
 
 
@@ -282,10 +445,13 @@ def generation_all(
     mesh = face_reduce_worker(mesh)
     logger.info("---Face Reduction takes %s seconds ---" % (time.time() - tmp_time))
     stats['time']['face reduction'] = time.time() - tmp_time
+    _unload_shape_worker('mv_worker')
+    _unload_shape_worker('i23d_worker')
 
     tmp_time = time.time()
-    textured_mesh = texgen_worker(mesh, image)
+    textured_mesh = get_texgen_worker()(mesh, image)
     logger.info("---Texture Generation takes %s seconds ---" % (time.time() - tmp_time))
+    _release_memory()
     stats['time']['texture generation'] = time.time() - tmp_time
     stats['time']['total'] = time.time() - start_time_0
 
@@ -402,7 +568,7 @@ def build_app():
                         caption = gr.Textbox(label='Text Prompt',
                                              placeholder='HunyuanDiT will be used to generate image.',
                                              info='Example: A 3D model of a cute cat, white background')
-                    with gr.Tab('MultiView Prompt', visible=MV_MODE) as tab_mv:
+                    with gr.Tab('MultiView Prompt', visible=_mv_enabled()) as tab_mv:
                         # gr.Label('Please upload at least one front image.')
                         with gr.Row():
                             mv_image_front = gr.Image(label='Front', type='pil', image_mode='RGBA', height=140,
@@ -491,7 +657,7 @@ def build_app():
                         with gr.Row():
                             gr.Examples(examples=example_ts, inputs=[caption],
                                         label=None, examples_per_page=18)
-                    with gr.Tab('MultiView to 3D Gallery', id='tab_mv_gallery', visible=MV_MODE) as tab_mv:
+                    with gr.Tab('MultiView to 3D Gallery', id='tab_mv_gallery', visible=_mv_enabled()) as tab_mv:
                         with gr.Row():
                             gr.Examples(examples=example_mvs,
                                         inputs=[mv_image_front, mv_image_back, mv_image_left, mv_image_right],
@@ -505,9 +671,10 @@ def build_app():
         if not HAS_TEXTUREGEN:
             gr.HTML("""
             <div style="margin-top: 5px;"  align="center">
-                <b>Warning: </b>
-                Texture synthesis is disable due to missing requirements,
-                 please install requirements following <a href="https://github.com/Tencent/Hunyuan3D-2?tab=readme-ov-file#install-requirements">README.md</a>to activate it.
+                <b>Texture synthesis runs in a separate process:</b>
+                this app was started with <code>--disable_tex</code> (recommended on low-RAM
+                machines). Run <code>python gradio_texture_app.py --low_vram_mode</code> to
+                texture meshes from this app's cache.
             </div>
             """)
         if not args.enable_t23d:
@@ -521,6 +688,8 @@ def build_app():
         tab_ip.select(fn=lambda: gr.update(selected='tab_img_gallery'), outputs=gallery)
         if HAS_T2I:
             tab_tp.select(fn=lambda: gr.update(selected='tab_txt_gallery'), outputs=gallery)
+        if _mv_enabled():
+            tab_mv.select(fn=lambda: gr.update(selected='tab_mv_gallery'), outputs=gallery)
 
         btn.click(
             shape_generation,
@@ -654,6 +823,13 @@ if __name__ == '__main__':
     parser.add_argument('--mc_algo', type=str, default='mc')
     parser.add_argument('--cache-path', type=str, default='gradio_cache')
     parser.add_argument('--enable_t23d', action='store_true')
+    parser.add_argument('--enable_mv', action='store_true',
+                        help='Also enable the MultiView tab alongside single-image/text. '
+                             'Uses a second Hunyuan3D-2mv shape pipeline, loaded lazily on '
+                             'first multi-view generation (weights download then).')
+    parser.add_argument('--mv_model_path', type=str, default='tencent/Hunyuan3D-2mv')
+    parser.add_argument('--mv_subfolder', type=str, default='hunyuan3d-dit-v2-mv',
+                        help='Use hunyuan3d-dit-v2-mv-turbo for the fast (5-step) variant.')
     parser.add_argument('--disable_tex', action='store_true')
     parser.add_argument('--enable_flashvdm', action='store_true')
     parser.add_argument('--compile', action='store_true')
@@ -666,6 +842,7 @@ if __name__ == '__main__':
     CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
     MV_MODE = 'mv' in args.model_path
     TURBO_MODE = 'turbo' in args.subfolder
+    ENABLE_MV = args.enable_mv
 
     HTML_HEIGHT = 690 if MV_MODE else 650
     HTML_WIDTH = 500
@@ -689,26 +866,10 @@ if __name__ == '__main__':
 
     SUPPORTED_FORMATS = ['glb', 'obj', 'ply', 'stl']
 
-    HAS_TEXTUREGEN = False
-    if not args.disable_tex:
-        try:
-            from hy3dgen.texgen import Hunyuan3DPaintPipeline
-
-            texgen_worker = Hunyuan3DPaintPipeline.from_pretrained(args.texgen_model_path)
-            if args.low_vram_mode:
-                texgen_worker.enable_model_cpu_offload()
-            # Not help much, ignore for now.
-            # if args.compile:
-            #     texgen_worker.models['delight_model'].pipeline.unet.compile()
-            #     texgen_worker.models['delight_model'].pipeline.vae.compile()
-            #     texgen_worker.models['multiview_model'].pipeline.unet.compile()
-            #     texgen_worker.models['multiview_model'].pipeline.vae.compile()
-            HAS_TEXTUREGEN = True
-        except Exception as e:
-            print(e)
-            print("Failed to load texture generator.")
-            print('Please try to install requirements by following README.md')
-            HAS_TEXTUREGEN = False
+    # Texture pipeline loads lazily on first textured generation (after
+    # the shape pipeline is unloaded). Eager loading here kept its
+    # weights resident in RAM from startup and stacked with MV loading.
+    HAS_TEXTUREGEN = not args.disable_tex
 
     HAS_T2I = True
     if args.enable_t23d:
