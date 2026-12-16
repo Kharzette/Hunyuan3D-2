@@ -426,12 +426,13 @@ class UNet2p5DConditionModel(torch.nn.Module):
         unet_ckpt_path = os.path.join(pretrained_model_name_or_path, 'diffusion_pytorch_model.bin')
         with open(config_path, 'r', encoding='utf-8') as file:
             config = json.load(file)
-        unet = UNet2DConditionModel(**config)
-        unet = UNet2p5DConditionModel(unet)
-        unet_ckpt = torch.load(unet_ckpt_path, map_location='cpu', weights_only=True)
-        unet.load_state_dict(unet_ckpt, strict=True)
-        unet = unet.to(torch_dtype)
-        return unet
+        # fork: memory-map the fp32 checkpoint and convert tensor by tensor
+        from hy3dgen.lowmem import empty_parameters, load_state
+        device = kwargs.pop('device', 'cpu')
+        with empty_parameters():
+            unet = UNet2p5DConditionModel(UNet2DConditionModel(**config))
+        unet_ckpt = torch.load(unet_ckpt_path, map_location='cpu', weights_only=True, mmap=True)
+        return load_state(unet, unet_ckpt, device, torch_dtype)
 
     def init_condition(self):
         self.unet.conv_in = torch.nn.Conv2d(

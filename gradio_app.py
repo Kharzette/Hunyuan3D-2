@@ -12,173 +12,51 @@
 # fine-tuning enabling code and other elements of the foregoing made publicly available
 # by Tencent in accordance with TENCENT HUNYUAN COMMUNITY LICENSE AGREEMENT.
 #
-# Multi-view support for Hunyuan3D-2 gradio_app.py
-#
-# - New --enable_mv flag: shows the MultiView tab (front/back/left/right)
-#   alongside the existing single-image/text tabs in one process.
-# - Multi-view generation uses a second Hunyuan3D-2mv shape pipeline
-#   (examples/shape_gen_multiview.py), loaded lazily on first use.
-# - Pure --model_path ...2mv launches keep upstream behaviour.
-# - Fixes a latent KeyError when the front view is omitted.
+# Modified in this fork, see FORK_NOTES.md: this process only serves the UI. It
+# loads no models; each pipeline stage runs in a worker subprocess (lowram/).
 
+import argparse
+import datetime
 import os
 import random
 import shutil
-import threading
-import gc
 import time
 from glob import glob
 from pathlib import Path
 
 import gradio as gr
-import torch
-import trimesh
 import uvicorn
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
-import uuid
 
-from hy3dgen.shapegen.utils import logger
+from lowram.jobs import StageError, StageRunner, new_job, update_manifest
 
 MAX_SEED = int(1e7)
+CUSTOM_CSS = """
+.app.svelte-wpkpf6.svelte-wpkpf6:not(.fill_width) {
+    max-width: 1480px;
+}
+.mv-image button .wrap {
+    font-size: 10px;
+}
 
-# --- Optional multi-view shape pipeline (see --enable_mv) ----------
-# Loaded lazily on first multi-view generation, so the default
-# single-view launch pays no download/VRAM until multi-view is used.
-# In pure multi-view mode (--model_path ...2mv) i23d_worker already IS
-# the mv pipeline and this stays None.
-mv_worker = None
-mv_worker_lock = threading.Lock()
+.mv-image .icon-wrap {
+    width: 20px;
+}
 
-# Shape pipelines are swapped, never both resident: the single-view and
-# multi-view DiTs (plus texgen) together blew past 31 GB RSS. Loading
-# the other pipeline first unloads this one and trims freed arenas back
-# to the OS (CPython/glibc otherwise retain them indefinitely).
-i23d_worker = None
-
-
-def _release_memory():
-    gc.collect()
-    try:
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except Exception:
-        pass
-    try:
-        import ctypes
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
-
-
-def _unload_shape_worker(name):
-    worker = globals().get(name)
-    if worker is None:
-        return
-    globals()[name] = None
-    del worker
-    _release_memory()
-
-
-def get_i23d_worker():
-    """Return the single-view shape pipeline, reloading it if swapped out."""
-    global i23d_worker
-    if i23d_worker is not None:
-        return i23d_worker
-    with mv_worker_lock:
-        if i23d_worker is not None:
-            return i23d_worker
-        launch = globals().get('args')
-        print(f"Loading single-view shape pipeline {launch.model_path}/{launch.subfolder} "
-              f"(reloading after multi-view use)...")
-        i23d_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-            launch.model_path,
-            subfolder=launch.subfolder,
-            use_safetensors=True,
-            device=launch.device,
-        )
-        if launch.enable_flashvdm:
-            mc_algo = 'mc' if launch.device in ['cpu', 'mps'] else launch.mc_algo
-            i23d_worker.enable_flashvdm(mc_algo=mc_algo)
-        if launch.compile:
-            i23d_worker.compile()
-        return i23d_worker
-
-
-def get_mv_worker():
-    """Return the lazily-loaded Hunyuan3D-2mv shape pipeline."""
-    global mv_worker
-    if mv_worker is not None:
-        return mv_worker
-    with mv_worker_lock:
-        if mv_worker is not None:
-            return mv_worker
-        launch = globals().get('args')
-        mv_model_path = getattr(launch, 'mv_model_path', 'tencent/Hunyuan3D-2mv')
-        mv_subfolder = getattr(launch, 'mv_subfolder', 'hunyuan3d-dit-v2-mv')
-        print(f'Loading multi-view shape pipeline {mv_model_path}/{mv_subfolder} '
-              f'(first multi-view generation only; may download weights)...')
-        try:
-            mv_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-                mv_model_path,
-                subfolder=mv_subfolder,
-                variant='fp16',
-                use_safetensors=True,
-                device=getattr(launch, 'device', 'cuda'),
-            )
-        except Exception:
-            mv_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-                mv_model_path,
-                subfolder=mv_subfolder,
-                use_safetensors=True,
-                device=getattr(launch, 'device', 'cuda'),
-            )
-        if getattr(launch, 'enable_flashvdm', False):
-            mc_algo = 'mc' if getattr(launch, 'device', 'cuda') in ['cpu', 'mps'] else getattr(launch, 'mc_algo', 'mc')
-            mv_worker.enable_flashvdm(mc_algo=mc_algo)
-        if getattr(launch, 'low_vram_mode', False):
-            try:
-                mv_worker.components = {
-                    'conditioner': mv_worker.conditioner,
-                    'model': mv_worker.model,
-                    'vae': mv_worker.vae,
-                    'scheduler': mv_worker.scheduler,
-                    'image_processor': mv_worker.image_processor,
-                }
-                #mv_worker.enable_model_cpu_offload()
-            except Exception as e:
-                print(f'Warning: could not enable cpu offload for mv pipeline: {e}')
-        return mv_worker
-
-
-texgen_worker = None
-
-
-def get_texgen_worker():
-    """Return the paint pipeline, loading it lazily after shape unload."""
-    global texgen_worker
-    if texgen_worker is not None:
-        return texgen_worker
-    with mv_worker_lock:
-        if texgen_worker is not None:
-            return texgen_worker
-        launch = globals().get('args')
-        if getattr(launch, 'disable_tex', False):
-            raise gr.Error("Texture generation is disabled (--disable_tex).")
-        from hy3dgen.texgen import Hunyuan3DPaintPipeline
-        print(f"Loading texture pipeline {launch.texgen_model_path} "
-              f"(first textured generation only)...")
-        try:
-            texgen_worker = Hunyuan3DPaintPipeline.from_pretrained(launch.texgen_model_path)
-        except Exception as e:
-            raise gr.Error(f"Failed to load texture generator: {e}")
-        if getattr(launch, 'low_vram_mode', False):
-            texgen_worker.enable_model_cpu_offload()
-        return texgen_worker
+"""
 
 
 def _mv_enabled():
-    return bool(globals().get('MV_MODE')) or bool(globals().get('ENABLE_MV'))
+    return MV_MODE or ENABLE_MV
+
+
+def run_stages(*steps):
+    try:
+        return RUNNER.run(*steps)
+    except StageError as e:
+        raise gr.Error(str(e))
+
 
 def get_example_img_list():
     print('Loading example img list ...')
@@ -207,39 +85,6 @@ def get_example_mv_list():
                 view_list.append(None)
         mv_list.append(view_list)
     return mv_list
-
-
-def gen_save_folder(max_size=200):
-    os.makedirs(SAVE_DIR, exist_ok=True)
-
-    # 获取所有文件夹路径
-    dirs = [f for f in Path(SAVE_DIR).iterdir() if f.is_dir()]
-
-    # 如果文件夹数量超过 max_size，删除创建时间最久的文件夹
-    if len(dirs) >= max_size:
-        # 按创建时间排序，最久的排在前面
-        oldest_dir = min(dirs, key=lambda x: x.stat().st_ctime)
-        shutil.rmtree(oldest_dir)
-        print(f"Removed the oldest folder: {oldest_dir}")
-
-    # 生成一个新的 uuid 文件夹名称
-    new_folder = os.path.join(SAVE_DIR, str(uuid.uuid4()))
-    os.makedirs(new_folder, exist_ok=True)
-    print(f"Created new folder: {new_folder}")
-
-    return new_folder
-
-
-def export_mesh(mesh, save_folder, textured=False, type='glb'):
-    if textured:
-        path = os.path.join(save_folder, f'textured_mesh.{type}')
-    else:
-        path = os.path.join(save_folder, f'white_mesh.{type}')
-    if type not in ['glb', 'obj']:
-        mesh.export(path)
-    else:
-        mesh.export(path, include_normals=textured)
-    return path
 
 
 def randomize_seed_fn(seed: int, randomize_seed: bool) -> int:
@@ -280,126 +125,69 @@ def build_model_viewer_html(save_folder, height=660, width=790, textured=False):
     """
 
 
-def _gen_shape(
-    caption=None,
-    image=None,
-    mv_image_front=None,
-    mv_image_back=None,
-    mv_image_left=None,
-    mv_image_right=None,
-    steps=50,
-    guidance_scale=7.5,
-    seed=1234,
-    octree_resolution=256,
-    check_box_rembg=False,
-    num_chunks=200000,
-    randomize_seed: bool = False,
+def _prepare_shape(
+    caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right,
+    steps, guidance_scale, seed, octree_resolution, check_box_rembg, num_chunks, randomize_seed,
 ):
-
-    mv_used = any(v is not None for v in (mv_image_front, mv_image_back, mv_image_left, mv_image_right))
-    if mv_used and not _mv_enabled():
+    """Create a job folder holding the inputs; return it with the stage steps and stats."""
+    views = {'front': mv_image_front, 'back': mv_image_back, 'left': mv_image_left, 'right': mv_image_right}
+    views = {k: v for k, v in views.items() if v is not None}
+    if views and not _mv_enabled():
         raise gr.Error("Multi-view needs --enable_mv (or launch with --model_path tencent/Hunyuan3D-2mv).")
-    if not mv_used and not MV_MODE and image is None and caption is None:
+    if MV_MODE and not views:
+        raise gr.Error("Please provide at least one view image.")
+    if not views and image is None and not caption:
         raise gr.Error("Please provide either a caption or an image, or use the MultiView tab.")
-    if mv_used or MV_MODE:
-        if not mv_used:
-            raise gr.Error("Please provide at least one view image.")
-        image = {}
-        if mv_image_front:
-            image['front'] = mv_image_front
-        if mv_image_back:
-            image['back'] = mv_image_back
-        if mv_image_left:
-            image['left'] = mv_image_left
-        if mv_image_right:
-            image['right'] = mv_image_right
+    from_text = not views and image is None
+    if from_text and not args.enable_t23d:
+        raise gr.Error("Text to 3D is disabled. Please enable it with `python gradio_app.py --enable_t23d`.")
 
+    stage = 'multi' if views else 'single'
     seed = int(randomize_seed_fn(seed, randomize_seed))
+    params = {
+        'caption': caption,
+        'steps': int(steps),
+        'guidance_scale': float(guidance_scale),
+        'seed': seed,
+        'octree_resolution': int(octree_resolution),
+        'check_box_rembg': bool(check_box_rembg),
+        'num_chunks': int(num_chunks),
+    }
+    folder = new_job(SAVE_DIR, kind=stage, params=params)
+    images = {}
+    for view, img in (views or {'front': image}).items():
+        images[view] = os.path.join(folder, f'input_{view}.png')
+        if img is not None:
+            img.save(images[view])
+    update_manifest(folder, inputs={view: os.path.basename(path) for view, path in images.items()})
 
-    octree_resolution = int(octree_resolution)
-    if caption: print('prompt is', caption)
-    save_folder = gen_save_folder()
+    plan = []
+    if from_text:
+        plan.append(('text', 'text2image', dict(folder=folder, caption=caption)))
+    plan.append((stage, 'shape', dict(
+        folder=folder, images=images, force_rembg=params['check_box_rembg'] or from_text,
+        steps=params['steps'], guidance_scale=params['guidance_scale'], seed=seed,
+        octree_resolution=params['octree_resolution'], num_chunks=params['num_chunks'])))
+
     stats = {
         'model': {
-            'shapegen': (f"{args.mv_model_path}/{args.mv_subfolder}" if mv_used and not MV_MODE
+            'shapegen': (f"{CONFIG['mv_model_path']}/{CONFIG['mv_subfolder']}" if views
                          else f'{args.model_path}/{args.subfolder}'),
-            'texgen': f'{args.texgen_model_path}',
+            'texgen': f'{args.texgen_model_path}/{args.texgen_subfolder}',
         },
-        'params': {
-            'caption': caption,
-            'steps': steps,
-            'guidance_scale': guidance_scale,
-            'seed': seed,
-            'octree_resolution': octree_resolution,
-            'check_box_rembg': check_box_rembg,
-            'num_chunks': num_chunks,
-        }
+        'params': params,
     }
-    time_meta = {}
+    return folder, plan, stats, seed
 
-    if image is None:
-        start_time = time.time()
-        try:
-            image = t2i_worker(caption)
-        except Exception as e:
-            raise gr.Error(f"Text to 3D is disable. Please enable it by `python gradio_app.py --enable_t23d`.")
-        time_meta['text2image'] = time.time() - start_time
 
-    # remove disk io to make responding faster, uncomment at your will.
-    # image.save(os.path.join(save_folder, 'input.png'))
-    if mv_used or MV_MODE:
-        start_time = time.time()
-        for k, v in image.items():
-            if check_box_rembg or v.mode == "RGB":
-                img = rmbg_worker(v.convert('RGB'))
-                image[k] = img
-        time_meta['remove background'] = time.time() - start_time
-    else:
-        if check_box_rembg or image.mode == "RGB":
-            start_time = time.time()
-            image = rmbg_worker(image.convert('RGB'))
-            time_meta['remove background'] = time.time() - start_time
-
-    # remove disk io to make responding faster, uncomment at your will.
-    # image.save(os.path.join(save_folder, 'rembg.png'))
-
-    # image to white model
-    start_time = time.time()
-
-    generator = torch.Generator()
-    generator = generator.manual_seed(int(seed))
-    _unload_shape_worker('texgen_worker')
-    if MV_MODE:
-        shape_worker = get_i23d_worker()  # startup pipeline IS the mv one here
-    elif mv_used:
-        _unload_shape_worker('i23d_worker')
-        shape_worker = get_mv_worker()
-    else:
-        _unload_shape_worker('mv_worker')
-        shape_worker = get_i23d_worker()
-    outputs = shape_worker(
-        image=image,
-        num_inference_steps=steps,
-        guidance_scale=guidance_scale,
-        generator=generator,
-        octree_resolution=octree_resolution,
-        num_chunks=num_chunks,
-        output_type='mesh'
-    )
-    time_meta['shape generation'] = time.time() - start_time
-    logger.info("---Shape generation takes %s seconds ---" % (time.time() - start_time))
-    _release_memory()  # drop sampling caches before export/texgen
-
-    tmp_start = time.time()
-    mesh = export_to_trimesh(outputs)[0]
-    time_meta['export to trimesh'] = time.time() - tmp_start
-
-    stats['number_of_faces'] = mesh.faces.shape[0]
-    stats['number_of_vertices'] = mesh.vertices.shape[0]
-
-    stats['time'] = time_meta
-    main_image = image if not (mv_used or MV_MODE) else image.get('front') or next(iter(image.values()))
-    return mesh, main_image, save_folder, stats, seed
+def _finish_stats(folder, stats, results, start_time):
+    """Merge what the stages reported into the stats shown in the UI and the manifest."""
+    stats['time'] = {}
+    for result in results:
+        for key, seconds in result['time'].items():
+            stats['time'][key] = stats['time'].get(key, 0) + seconds
+    stats['time']['total'] = time.time() - start_time
+    update_manifest(folder, stats=stats)
 
 
 def generation_all(
@@ -417,54 +205,21 @@ def generation_all(
     num_chunks=200000,
     randomize_seed: bool = False,
 ):
-    start_time_0 = time.time()
-    mesh, image, save_folder, stats, seed = _gen_shape(
-        caption,
-        image,
-        mv_image_front=mv_image_front,
-        mv_image_back=mv_image_back,
-        mv_image_left=mv_image_left,
-        mv_image_right=mv_image_right,
-        steps=steps,
-        guidance_scale=guidance_scale,
-        seed=seed,
-        octree_resolution=octree_resolution,
-        check_box_rembg=check_box_rembg,
-        num_chunks=num_chunks,
-        randomize_seed=randomize_seed,
-    )
-    path = export_mesh(mesh, save_folder, textured=False)
-
-    # tmp_time = time.time()
-    # mesh = floater_remove_worker(mesh)
-    # mesh = degenerate_face_remove_worker(mesh)
-    # logger.info("---Postprocessing takes %s seconds ---" % (time.time() - tmp_time))
-    # stats['time']['postprocessing'] = time.time() - tmp_time
-
-    tmp_time = time.time()
-    mesh = face_reduce_worker(mesh)
-    logger.info("---Face Reduction takes %s seconds ---" % (time.time() - tmp_time))
-    stats['time']['face reduction'] = time.time() - tmp_time
-    _unload_shape_worker('mv_worker')
-    _unload_shape_worker('i23d_worker')
-
-    tmp_time = time.time()
-    textured_mesh = get_texgen_worker()(mesh, image)
-    logger.info("---Texture Generation takes %s seconds ---" % (time.time() - tmp_time))
-    _release_memory()
-    stats['time']['texture generation'] = time.time() - tmp_time
-    stats['time']['total'] = time.time() - start_time_0
-
-    textured_mesh.metadata['extras'] = stats
-    path_textured = export_mesh(textured_mesh, save_folder, textured=True)
-    model_viewer_html_textured = build_model_viewer_html(save_folder, height=HTML_HEIGHT, width=HTML_WIDTH,
-                                                         textured=True)
-    if args.low_vram_mode:
-        torch.cuda.empty_cache()
+    start_time = time.time()
+    if not HAS_TEXTUREGEN:
+        raise gr.Error("Texture generation is disabled (--disable_tex).")
+    folder, plan, stats, seed = _prepare_shape(
+        caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right,
+        steps, guidance_scale, seed, octree_resolution, check_box_rembg, num_chunks, randomize_seed)
+    results = run_stages(*plan, ('texture', 'texture', dict(folder=folder, stats=stats)))
+    shape, textured = results[-2:]
+    stats['number_of_faces'] = shape['number_of_faces']
+    stats['number_of_vertices'] = shape['number_of_vertices']
+    _finish_stats(folder, stats, results, start_time)
     return (
-        gr.update(value=path),
-        gr.update(value=path_textured),
-        model_viewer_html_textured,
+        gr.update(value=shape['mesh']),
+        gr.update(value=textured['mesh']),
+        build_model_viewer_html(folder, height=HTML_HEIGHT, width=HTML_WIDTH, textured=True),
         stats,
         seed,
     )
@@ -485,35 +240,93 @@ def shape_generation(
     num_chunks=200000,
     randomize_seed: bool = False,
 ):
-    start_time_0 = time.time()
-    mesh, image, save_folder, stats, seed = _gen_shape(
-        caption,
-        image,
-        mv_image_front=mv_image_front,
-        mv_image_back=mv_image_back,
-        mv_image_left=mv_image_left,
-        mv_image_right=mv_image_right,
-        steps=steps,
-        guidance_scale=guidance_scale,
-        seed=seed,
-        octree_resolution=octree_resolution,
-        check_box_rembg=check_box_rembg,
-        num_chunks=num_chunks,
-        randomize_seed=randomize_seed,
-    )
-    stats['time']['total'] = time.time() - start_time_0
-    mesh.metadata['extras'] = stats
-
-    path = export_mesh(mesh, save_folder, textured=False)
-    model_viewer_html = build_model_viewer_html(save_folder, height=HTML_HEIGHT, width=HTML_WIDTH)
-    if args.low_vram_mode:
-        torch.cuda.empty_cache()
+    start_time = time.time()
+    folder, plan, stats, seed = _prepare_shape(
+        caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right,
+        steps, guidance_scale, seed, octree_resolution, check_box_rembg, num_chunks, randomize_seed)
+    results = run_stages(*plan)
+    stats['number_of_faces'] = results[-1]['number_of_faces']
+    stats['number_of_vertices'] = results[-1]['number_of_vertices']
+    _finish_stats(folder, stats, results, start_time)
     return (
-        gr.update(value=path),
-        model_viewer_html,
+        gr.update(value=results[-1]['mesh']),
+        build_model_viewer_html(folder, height=HTML_HEIGHT, width=HTML_WIDTH),
         stats,
         seed,
     )
+
+
+def list_white_meshes():
+    meshes = sorted(Path(SAVE_DIR).glob("*/white_mesh.glb"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return [(f"{p.parent.name[:8]} · {datetime.datetime.fromtimestamp(p.stat().st_mtime):%m-%d %H:%M}", str(p))
+            for p in meshes]
+
+
+def refresh_meshes():
+    choices = list_white_meshes()
+    return gr.update(choices=choices, value=choices[0][1] if choices else None)
+
+
+def texture_generation(mesh_file, cache_mesh, front, back, left, right):
+    """Texture an uploaded or previously generated mesh."""
+    start_time = time.time()
+    src = mesh_file or cache_mesh
+    if not src:
+        raise gr.Error("Choose a recent white mesh or upload a GLB.")
+    if front is None:
+        raise gr.Error("A front image is required for texturing.")
+    reduced = Path(src).with_name('reduced_mesh.glb')
+    mesh = str(reduced) if not mesh_file and reduced.exists() else src
+
+    folder = new_job(SAVE_DIR, kind='texture', source_mesh=str(src))
+    images = {}
+    for view, img in (('front', front), ('back', back), ('left', left), ('right', right)):
+        if img is not None:
+            images[view] = os.path.join(folder, f'input_{view}.png')
+            img.save(images[view])
+    update_manifest(folder, inputs={view: os.path.basename(path) for view, path in images.items()})
+
+    result, = run_stages(('texture', 'texture', dict(
+        folder=folder, mesh=os.path.abspath(mesh), images=images)))
+    stats = {
+        'source_mesh': str(src),
+        'num_prompt_images': len(images),
+        'number_of_faces': result['number_of_faces'],
+        'number_of_vertices': result['number_of_vertices'],
+    }
+    _finish_stats(folder, stats, [result], start_time)
+    return result['mesh'], result['mesh'], stats
+
+
+def build_texture_app():
+    choices = list_white_meshes()
+    with gr.Blocks(theme=gr.themes.Base(), title='Hunyuan3D-2 Texturing', analytics_enabled=False) as demo:
+        gr.Markdown("Pick a mesh generated earlier, or upload a GLB, add a front image (back/left/right are "
+                    "optional extra prompts) and generate the textured mesh.")
+        with gr.Row():
+            with gr.Column(scale=1):
+                cache_mesh = gr.Dropdown(label="Recent white mesh", choices=choices,
+                                         value=choices[0][1] if choices else None)
+                refresh_btn = gr.Button(value="Refresh list", min_width=100)
+                mesh_file = gr.File(label="...or upload a white-mesh GLB", file_types=[".glb"], type="filepath")
+                with gr.Row():
+                    front = gr.Image(label='Front (required)', type='pil', image_mode='RGBA', height=160)
+                    back = gr.Image(label='Back (optional)', type='pil', image_mode='RGBA', height=160)
+                with gr.Row():
+                    left = gr.Image(label='Left (optional)', type='pil', image_mode='RGBA', height=160)
+                    right = gr.Image(label='Right (optional)', type='pil', image_mode='RGBA', height=160)
+                btn = gr.Button(value='Gen Textured Mesh', variant='primary', min_width=100)
+                stats = gr.Json({}, label='Texture Stats')
+            with gr.Column(scale=2):
+                viewer = gr.Model3D(label='Textured Mesh', height=640)
+                file_out = gr.File(label="Textured GLB")
+        refresh_btn.click(refresh_meshes, outputs=[cache_mesh])
+        btn.click(
+            texture_generation,
+            inputs=[mesh_file, cache_mesh, front, back, left, right],
+            outputs=[viewer, file_out, stats],
+        )
+    return demo
 
 
 def build_app():
@@ -541,21 +354,7 @@ def build_app():
       <a href="https://huggingface.co/Tencent/Hunyuan3D-2"> Pretrained Models</a> &ensp;
     </div>
     """
-    custom_css = """
-    .app.svelte-wpkpf6.svelte-wpkpf6:not(.fill_width) {
-        max-width: 1480px;
-    }
-    .mv-image button .wrap {
-        font-size: 10px;
-    }
-
-    .mv-image .icon-wrap {
-        width: 20px;
-    }
-
-    """
-
-    with gr.Blocks(theme=gr.themes.Base(), title='Hunyuan-3D-2.0', analytics_enabled=False, css=custom_css) as demo:
+    with gr.Blocks(theme=gr.themes.Base(), title='Hunyuan-3D-2.0', analytics_enabled=False, css=CUSTOM_CSS) as demo:
         gr.HTML(title_html)
 
         with gr.Row():
@@ -665,18 +464,9 @@ def build_app():
 
         gr.HTML(f"""
         <div align="center">
-        Activated Model - Shape Generation ({args.model_path}/{args.subfolder}) ; Texture Generation ({'Hunyuan3D-2' if HAS_TEXTUREGEN else 'Unavailable'})
+        Activated Model - Shape Generation ({args.model_path}/{args.subfolder}) ; Texture Generation ({args.texgen_model_path if HAS_TEXTUREGEN else 'Disabled'})
         </div>
         """)
-        if not HAS_TEXTUREGEN:
-            gr.HTML("""
-            <div style="margin-top: 5px;"  align="center">
-                <b>Texture synthesis runs in a separate process:</b>
-                this app was started with <code>--disable_tex</code> (recommended on low-RAM
-                machines). Run <code>python gradio_texture_app.py --low_vram_mode</code> to
-                texture meshes from this app's cache.
-            </div>
-            """)
         if not args.enable_t23d:
             gr.HTML("""
             <div style="margin-top: 5px;"  align="center">
@@ -771,30 +561,13 @@ def build_app():
 
             print(f'exporting {file_out}')
             print(f'reduce face to {target_face_num}')
-            if export_texture:
-                mesh = trimesh.load(file_out2)
-                save_folder = gen_save_folder()
-                path = export_mesh(mesh, save_folder, textured=True, type=file_type)
-
-                # for preview
-                save_folder = gen_save_folder()
-                _ = export_mesh(mesh, save_folder, textured=True)
-                model_viewer_html = build_model_viewer_html(save_folder, height=HTML_HEIGHT, width=HTML_WIDTH,
-                                                            textured=True)
-            else:
-                mesh = trimesh.load(file_out)
-                mesh = floater_remove_worker(mesh)
-                mesh = degenerate_face_remove_worker(mesh)
-                if reduce_face:
-                    mesh = face_reduce_worker(mesh, target_face_num)
-                save_folder = gen_save_folder()
-                path = export_mesh(mesh, save_folder, textured=False, type=file_type)
-
-                # for preview
-                save_folder = gen_save_folder()
-                _ = export_mesh(mesh, save_folder, textured=False)
-                model_viewer_html = build_model_viewer_html(save_folder, height=HTML_HEIGHT, width=HTML_WIDTH,
-                                                            textured=False)
+            folder = new_job(SAVE_DIR, kind='export')
+            result, = run_stages((None, 'convert', dict(
+                folder=folder, mesh=file_out2 if export_texture else file_out, file_type=file_type,
+                textured=bool(export_texture), target_faces=int(target_face_num) if reduce_face else None)))
+            path = result['file']
+            model_viewer_html = build_model_viewer_html(folder, height=HTML_HEIGHT, width=HTML_WIDTH,
+                                                        textured=bool(export_texture))
             print(f'export to {path}')
             return model_viewer_html, gr.update(value=path, interactive=True)
 
@@ -810,13 +583,18 @@ def build_app():
     return demo
 
 
-if __name__ == '__main__':
-    import argparse
+def main(argv=None):
+    global args, SAVE_DIR, CURRENT_DIR, MV_MODE, TURBO_MODE, ENABLE_MV, HAS_TEXTUREGEN, HAS_T2I, RUNNER, CONFIG
+    global HTML_HEIGHT, HTML_WIDTH, HTML_OUTPUT_PLACEHOLDER, SUPPORTED_FORMATS, example_is, example_ts, example_mvs
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--model_path", type=str, default='tencent/Hunyuan3D-2mini')
     parser.add_argument("--subfolder", type=str, default='hunyuan3d-dit-v2-mini-turbo')
     parser.add_argument("--texgen_model_path", type=str, default='tencent/Hunyuan3D-2')
+    parser.add_argument('--texgen_subfolder', type=str, default='hunyuan3d-paint-v2-0-turbo',
+                        help='Use hunyuan3d-paint-v2-0 for the standard (slower) paint model.')
+    parser.add_argument('--texture_only', action='store_true',
+                        help='Only show the tab that textures an existing mesh.')
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--host', type=str, default='0.0.0.0')
     parser.add_argument('--device', type=str, default='cuda')
@@ -833,10 +611,11 @@ if __name__ == '__main__':
     parser.add_argument('--disable_tex', action='store_true')
     parser.add_argument('--enable_flashvdm', action='store_true')
     parser.add_argument('--compile', action='store_true')
-    parser.add_argument('--low_vram_mode', action='store_true')
-    args = parser.parse_args()
+    parser.add_argument('--low_vram_mode', action='store_true',
+                        help='Offload texture models to the CPU between uses: less VRAM, more RAM.')
+    args = parser.parse_args(argv)
 
-    SAVE_DIR = args.cache_path
+    SAVE_DIR = os.path.abspath(args.cache_path)
     os.makedirs(SAVE_DIR, exist_ok=True)
 
     CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -855,50 +634,23 @@ if __name__ == '__main__':
     </div>
     """
 
-    INPUT_MESH_HTML = """
-    <div style='height: 490px; width: 100%; border-radius: 8px; 
-    border-color: #e5e7eb; order-style: solid; border-width: 1px;'>
-    </div>
-    """
     example_is = get_example_img_list()
     example_ts = get_example_txt_list()
     example_mvs = get_example_mv_list()
 
     SUPPORTED_FORMATS = ['glb', 'obj', 'ply', 'stl']
 
-    # Texture pipeline loads lazily on first textured generation (after
-    # the shape pipeline is unloaded). Eager loading here kept its
-    # weights resident in RAM from startup and stacked with MV loading.
     HAS_TEXTUREGEN = not args.disable_tex
-
     HAS_T2I = True
-    if args.enable_t23d:
-        from hy3dgen.text2image import HunyuanDiTPipeline
 
-        t2i_worker = HunyuanDiTPipeline('Tencent-Hunyuan/HunyuanDiT-v1.1-Diffusers-Distilled', device=args.device)
-        HAS_T2I = True
-
-    from hy3dgen.shapegen import FaceReducer, FloaterRemover, DegenerateFaceRemover, MeshSimplifier, \
-        Hunyuan3DDiTFlowMatchingPipeline
-    from hy3dgen.shapegen.pipelines import export_to_trimesh
-    from hy3dgen.rembg import BackgroundRemover
-
-    rmbg_worker = BackgroundRemover()
-    i23d_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-        args.model_path,
-        subfolder=args.subfolder,
-        use_safetensors=True,
-        device=args.device,
-    )
-    if args.enable_flashvdm:
-        mc_algo = 'mc' if args.device in ['cpu', 'mps'] else args.mc_algo
-        i23d_worker.enable_flashvdm(mc_algo=mc_algo)
-    if args.compile:
-        i23d_worker.compile()
-
-    floater_remove_worker = FloaterRemover()
-    degenerate_face_remove_worker = DegenerateFaceRemover()
-    face_reduce_worker = FaceReducer()
+    # Everything a worker needs to know; see lowram/worker.py.
+    CONFIG = {key: getattr(args, key) for key in (
+        'model_path', 'subfolder', 'mv_model_path', 'mv_subfolder', 'texgen_model_path', 'texgen_subfolder',
+        'device', 'mc_algo', 'enable_flashvdm', 'compile', 'low_vram_mode')}
+    CONFIG['t2i_model_path'] = 'Tencent-Hunyuan/HunyuanDiT-v1.1-Diffusers-Distilled'
+    if MV_MODE:  # a pure multi-view launch: the main model is the multi-view one
+        CONFIG['mv_model_path'], CONFIG['mv_subfolder'] = args.model_path, args.subfolder
+    RUNNER = StageRunner(CONFIG)
 
     # https://discuss.huggingface.co/t/how-to-serve-an-html-file/33921/2
     # create a FastAPI app
@@ -909,8 +661,20 @@ if __name__ == '__main__':
     app.mount("/static", StaticFiles(directory=static_dir, html=True), name="static")
     shutil.copytree('./assets/env_maps', os.path.join(static_dir, 'env_maps'), dirs_exist_ok=True)
 
-    if args.low_vram_mode:
-        torch.cuda.empty_cache()
-    demo = build_app()
-    app = gr.mount_gradio_app(app, demo, path="/")
-    uvicorn.run(app, host=args.host, port=args.port, workers=1)
+    if args.texture_only:
+        demo = build_texture_app()
+    elif HAS_TEXTUREGEN:
+        demo = gr.TabbedInterface([build_app(), build_texture_app()], ['Generate', 'Texture a Mesh'],
+                                  title='Hunyuan-3D-2.0', theme=gr.themes.Base(), css=CUSTOM_CSS,
+                                  analytics_enabled=False)
+    else:
+        demo = build_app()
+    app = gr.mount_gradio_app(app, demo, path="/", allowed_paths=[SAVE_DIR])
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, workers=1, timeout_graceful_shutdown=3)
+    finally:
+        RUNNER.close()
+
+
+if __name__ == '__main__':
+    main()

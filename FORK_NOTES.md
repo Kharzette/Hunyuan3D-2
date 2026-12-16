@@ -8,57 +8,92 @@ that modified files carry prominent change notices.
 
 ## Changed files
 
-- `gradio_app.py` — modified (see below).
-- `gradio_texture_app.py` — new file (stage-2 texture app).
-- `hy3dgen/texgen/hunyuanpaint/pipeline.py` — one-line device fix in
-  `denoise()` (see below).
+- `gradio_app.py`: modified. UI only; loads no models (see "Design").
+- `gradio_texture_app.py`: new in this fork. Thin wrapper that opens only the
+  "Texture a Mesh" tab.
+- `lowram/`: new. `jobs.py` (job folders, queue, worker lifetime) and
+  `worker.py` (one pipeline stage per process).
+- `hy3dgen/lowmem.py`: new. Loads checkpoints without an fp32 copy in RAM.
+- `hy3dgen/shapegen/pipelines.py`: `from_single_file()` uses `lowmem.py`.
+- `hy3dgen/texgen/hunyuanpaint/unet/modules.py`: `from_pretrained()` uses `lowmem.py`.
+- `hy3dgen/texgen/utils/multiview_utils.py`: loads the turbo paint UNet through
+  the class above instead of the copy shipped with the weights.
+- `hy3dgen/texgen/hunyuanpaint/pipeline.py`: device fix in `denoise()` (see below).
+- `tools/measure.py`, `tools/check_app.py`: new. Memory measurement and an
+  end-to-end check of a running app.
+- `NOTICE`: the upstream text plus this fork's statement.
 
-## gradio_app.py changes
+## Design
 
-1. **`--enable_mv` multi-view mode alongside single-view.**
-   Upstream shows the MultiView tab only in a pure
-   `--model_path tencent/Hunyuan3D-2mv` launch. This fork adds
-   `--enable_mv` (+ `--mv_model_path`, `--mv_subfolder`): the
-   MultiView tab and gallery appear next to the single-image/text
-   tabs, and supplying any of Front/Back/Left/Right routes shape
-   generation to a lazily loaded Hunyuan3D-2mv pipeline
-   (`get_mv_worker()`), whose image processor consumes the
-   view-tagged dict. Pure mv launches keep upstream behaviour.
-   Also fixes a latent `KeyError` when the front view is omitted
-   (texturing falls back to the first supplied view).
-2. **Shape-pipeline swapping for low-RAM machines.**
-   `get_i23d_worker()` / `get_mv_worker()` load on demand;
-   `_unload_shape_worker()` unloads the inactive shape pipeline
-   before the other loads, followed by `_release_memory()`
-   (`gc.collect()` + CUDA cache release + glibc `malloc_trim`).
-   Motivated by OOM kills at ~31 GB RSS with both pipelines resident.
-3. **Lazy texture pipeline.** Texgen no longer loads eagerly at
-   startup; `get_texgen_worker()` loads it on first textured
-   generation, after shape pipelines are unloaded, and shape
-   generation unloads texgen first. `HAS_TEXTUREGEN` is now simply
-   `not args.disable_tex`.
-4. **Two-process workflow.** With `--disable_tex`, the shape app
-   prints a pointer to `gradio_texture_app.py` instead of the
-   upstream missing-requirements warning. Recommended launch
-   (allocator tunables materially reduce retained-arena RSS):
+`gradio_app.py` is an orchestrator of about 0.16 GB that never imports torch.
+Every stage (single-view shape, multi-view shape, texture, text-to-image) runs
+in a worker subprocess, `python -m lowram.worker STAGE CONFIG`:
 
-   ```bash
-   MALLOC_ARENA_MAX=2 MALLOC_MMAP_THRESHOLD_=65536 MALLOC_TRIM_THRESHOLD_=65536 \
-     python gradio_app.py --enable_mv --low_vram_mode --disable_tex
-   ```
+- One queue runs all jobs in order, and **at most one worker is alive**. It stays
+  warm while the same stage is requested and is killed when another one is needed.
+  Process exit is what returns the memory.
+- App and worker exchange one JSON line per request and reply. A worker exits when
+  its stdin closes, so it cannot outlive the app. If a worker dies or a stage
+  fails, the UI shows the error and the next job starts a fresh worker.
+- Stages hand off through a job folder, `gradio_cache/<uuid>/`: `input_*.png`,
+  `cutout_*.png` (background removed), `white_mesh.glb`, `reduced_mesh.glb`
+  (at most 40k faces, what gets textured), `textured_mesh.glb`, `manifest.json`.
 
-## gradio_texture_app.py (new)
+Options added by this fork: `--enable_mv`, `--mv_model_path`, `--mv_subfolder`
+(MultiView tab next to the single-image one), `--texgen_subfolder`,
+`--texture_only`. The malloc environment variables recommended earlier are no
+longer needed:
 
-Standalone stage-2 texture app (default port 8081). Loads only the
-paint pipeline, lazily; accepts a recent `white_mesh.glb` from the
-shared `gradio_cache` or an uploaded GLB, plus a required front
-image and optional back/left/right prompts; writes
-`gradio_cache/texture/<uuid>/textured_mesh.glb` with a 3D preview.
-Run it as a separate process after stage 1 exits, so the OS reclaims
-stage-1 memory entirely. Relevant flags: `--texgen_model_path`,
-`--texgen_subfolder` (default `hunyuan3d-paint-v2-0-turbo`; use
-`hunyuan3d-paint-v2-0` for standard quality), `--cache-path`,
-`--low_vram_mode`.
+```bash
+python gradio_app.py --enable_mv
+```
+
+`--low_vram_mode` offloads the texture models to the CPU: about 5.5 GB less VRAM
+for about 7 GB more RAM, so leave it off if the GPU has 16 GB. It does not affect
+the shape stages, where upstream's offload fails with a device mismatch.
+
+## Loading
+
+Upstream builds each module in fp32 on the CPU while the checkpoint is also in
+RAM, then converts. That load spike, not the resident size, was the peak of every
+stage. `lowmem.py` creates parameters on the meta device and moves each tensor from
+the checkpoint straight to the GPU in fp16.
+
+Do not replace `hunyuan3d-paint-v2-0-turbo/unet/*.bin` with the smaller
+`.safetensors` next to it: they are different weights. The standard (non-turbo)
+paint model ships its own UNet class and keeps the upstream loading path.
+
+## Measurements
+
+RX 9070 XT (16 GB), 31 GB RAM, torch 2.15.0+rocm10.0, default models. "Private" is
+anonymous memory, which the kernel cannot drop without swap; RSS also counts
+mapped files, which it can.
+
+| peak, GB | RSS before | RSS after | private before | private after |
+|---|---|---|---|---|
+| single-view shape | 14.0 | 5.9 | 9.6 | 5.2 |
+| multi-view shape | 17.4 | 7.4 | 11.9 | 6.7 |
+| texture | 16.2 | 10.9 | 15.5 | 4.1 |
+| whole session in the app | 23.3 | 10.3 | 21.8 | 6.8 |
+
+The session is single, single, multi, shape+texture, single; generation time was
+209 s before and 173 s after (one run each). Under a hard 16 GB cgroup limit without
+swap the previous version was OOM-killed at the multi-view step; this one completes
+the workflow at 16, 12 and 8 GB. To repeat:
+
+```bash
+systemd-run --user --scope -p MemoryMax=16000000000 -p MemorySwapMax=0 \
+  python gradio_app.py --enable_mv
+python tools/check_app.py --rounds 2    # in another shell
+```
+
+## Fixes
+
+- Texturing an existing mesh now reduces it to 40k faces and removes the
+  background of opaque images, like the combined path.
+- The shape loaders fall back from fp16 only when that file is missing, not on any
+  error such as out of memory.
+- The oldest-job cleanup only deletes job folders.
 
 ## Environment notes (not code changes)
 
@@ -79,6 +114,11 @@ recorded here because they were required to build/run upstream code:
 - A Numba TBB version warning (TBB 12050 < 12060) is harmless:
   Numba falls back to another threading layer; it only affects
   CPU-side trimesh helpers, not diffusion.
+- Also works without a system ROCm or conda (Python 3.12, checked with
+  torch 2.15.0+rocm10.0): `pip install rocm-sdk-devel==10.0.0` from the PyTorch ROCm
+  index, then build with `ROCM_HOME`, `ROCM_PATH` and `HIP_PATH` set to
+  `rocm-sdk path --root`. Versions used: `transformers<5`, `huggingface_hub<1.0`,
+  `diffusers<0.36`, `gradio<6`. The user must be in the `render` group.
 
 ## hunyuanpaint/pipeline.py change
 

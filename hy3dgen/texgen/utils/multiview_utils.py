@@ -31,9 +31,17 @@ class Multiview_Diffusion_Net():
         current_file_path = os.path.abspath(__file__)
         custom_pipeline_path = os.path.join(os.path.dirname(current_file_path), '..', 'hunyuanpaint')
 
+        # fork: the turbo weights use this repo's UNet class, so load that ourselves,
+        # straight to the device. The standard weights ship a different class.
+        lean_unet = config.pipe_name == 'hunyuanpaint-turbo'
         pipeline = DiffusionPipeline.from_pretrained(
             multiview_ckpt_path,
-            custom_pipeline=custom_pipeline_path, torch_dtype=torch.float16)
+            custom_pipeline=custom_pipeline_path, torch_dtype=torch.float16,
+            **({'unet': None} if lean_unet else {}))
+        if lean_unet:
+            from ..hunyuanpaint.unet.modules import UNet2p5DConditionModel
+            pipeline.register_modules(unet=UNet2p5DConditionModel.from_pretrained(
+                os.path.join(multiview_ckpt_path, 'unet'), torch_dtype=torch.float16, device=self.device))
 
         if config.pipe_name in ['hunyuanpaint']:
             pipeline.scheduler = EulerAncestralDiscreteScheduler.from_config(pipeline.scheduler.config,

@@ -30,6 +30,7 @@ from tqdm import tqdm
 from .models.autoencoders import ShapeVAE
 from .models.autoencoders import SurfaceExtractors
 from .utils import logger, synchronize_timer, smart_load_model
+from ..lowmem import empty_parameters, load_state
 
 
 def retrieve_timesteps(
@@ -171,14 +172,18 @@ class Hunyuan3DDiTPipeline:
                 ckpt[model_name][new_key] = value
         else:
             ckpt = torch.load(ckpt_path, map_location='cpu', weights_only=True)
-        # load model
-        model = instantiate_from_config(config['model'])
-        model.load_state_dict(ckpt['model'])
-        vae = instantiate_from_config(config['vae'])
-        vae.load_state_dict(ckpt['vae'], strict=False)
-        conditioner = instantiate_from_config(config['conditioner'])
+        # load model (fork: no fp32 CPU copy, see hy3dgen/lowmem.py)
+        with empty_parameters():
+            model = instantiate_from_config(config['model'])
+            vae = instantiate_from_config(config['vae'])
+        load_state(model, ckpt.pop('model'), device, dtype)
+        load_state(vae, ckpt.pop('vae'), device, dtype, strict=False)
         if 'conditioner' in ckpt:
-            conditioner.load_state_dict(ckpt['conditioner'])
+            with empty_parameters():
+                conditioner = instantiate_from_config(config['conditioner'])
+            load_state(conditioner, ckpt.pop('conditioner'), device, dtype)
+        else:
+            conditioner = instantiate_from_config(config['conditioner'])
         image_processor = instantiate_from_config(config['image_processor'])
         scheduler = instantiate_from_config(config['scheduler'])
 
