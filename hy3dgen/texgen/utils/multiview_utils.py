@@ -31,9 +31,10 @@ class Multiview_Diffusion_Net():
         current_file_path = os.path.abspath(__file__)
         custom_pipeline_path = os.path.join(os.path.dirname(current_file_path), '..', 'hunyuanpaint')
 
-        # fork: the turbo weights use this repo's UNet class, so load that ourselves,
-        # straight to the device. The standard weights ship a different class.
-        lean_unet = config.pipe_name == 'hunyuanpaint-turbo'
+        # fork: load the UNet ourselves (repo class, lowmem) straight to the
+        # device for both paint variants. Verified: repo class keys match
+        # turbo and standard checkpoints exactly; unet configs identical.
+        lean_unet = config.pipe_name in ('hunyuanpaint-turbo', 'hunyuanpaint')
         pipeline = DiffusionPipeline.from_pretrained(
             multiview_ckpt_path,
             custom_pipeline=custom_pipeline_path, torch_dtype=torch.float16,
@@ -52,8 +53,15 @@ class Multiview_Diffusion_Net():
             pipeline.set_turbo(True)
             # pipeline.prepare() 
 
-        pipeline.set_progress_bar_config(disable=True)
+        # Bar on: tqdm writes to stderr, which Jabartik's worker inherits
+        # (the JSON protocol uses a dup'd stdout fd). Turned off upstream.
+        pipeline.set_progress_bar_config(disable=False)
         self.pipeline = pipeline.to(self.device)
+        # Decode latents slice-by-slice: one batched decode of every
+        # camera view OOMs at the decoder upsampling blocks when the
+        # models already fill VRAM (768 MiB alloc failure observed).
+        if hasattr(pipeline.vae, 'enable_slicing'):
+            pipeline.vae.enable_slicing()
 
     def seed_everything(self, seed):
         random.seed(seed)
@@ -90,6 +98,9 @@ class Multiview_Diffusion_Net():
         kwargs["normal_imgs"] = normal_image
         kwargs["position_imgs"] = position_image
 
-        mvd_image = self.pipeline(input_images, num_inference_steps=30, **kwargs).images
+        # Turbo denoises in 10 real steps (the pipeline swaps in a ddim
+        # subset); passing 30 made its progress bar stop at 10/30.
+        steps = 10 if getattr(self.pipeline, 'is_turbo', False) else 30
+        mvd_image = self.pipeline(input_images, num_inference_steps=steps, **kwargs).images
 
         return mvd_image

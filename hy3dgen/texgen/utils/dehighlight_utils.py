@@ -31,7 +31,8 @@ class Light_Shadow_Remover():
             safety_checker=None,
         )
         pipeline.scheduler = EulerAncestralDiscreteScheduler.from_config(pipeline.scheduler.config)
-        pipeline.set_progress_bar_config(disable=True)
+        # Bar on: tqdm to stderr (the worker inherits it); upstream hid it.
+        pipeline.set_progress_bar_config(disable=False)
 
         self.pipeline = pipeline.to(self.device, torch.float16)
     

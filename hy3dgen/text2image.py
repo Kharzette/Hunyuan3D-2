@@ -40,6 +40,12 @@ class HunyuanDiTPipeline:
             enable_pag=True,
             pag_applied_layers=["blocks.(16|17|18|19)"]
         ).to(device)
+        # Tiled VAE decode: the single 1024px decode OOMs at the decoder
+        # upsampling blocks with the transformer still resident (same
+        # failure as the paint pipeline). Slicing alone is a no-op at
+        # batch size 1; tiling splits the spatial extent instead.
+        self.pipe.vae.enable_tiling()
+        self.pipe.vae.enable_slicing()
         self.pos_txt = ",白色背景,3D风格,最佳质量"
         self.neg_txt = "文本,特写,裁剪,出框,最差质量,低质量,JPEG伪影,PGLY,重复,病态," \
                        "残缺,多余的手指,变异的手,画得不好的手,画得不好的脸,变异,畸形,模糊,脱水,糟糕的解剖学," \
@@ -64,14 +70,14 @@ class HunyuanDiTPipeline:
         )[0][0]
 
     @torch.no_grad()
-    def __call__(self, prompt, seed=0):
+    def __call__(self, prompt, seed=0, steps=25):
         seed_everything(seed)
         generator = torch.Generator(device=self.pipe.device)
         generator = generator.manual_seed(int(seed))
         out_img = self.pipe(
             prompt=prompt[:60] + self.pos_txt,
             negative_prompt=self.neg_txt,
-            num_inference_steps=25,
+            num_inference_steps=int(steps),
             pag_scale=1.3,
             width=1024,
             height=1024,

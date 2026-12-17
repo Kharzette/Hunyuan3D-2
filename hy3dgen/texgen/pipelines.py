@@ -14,6 +14,7 @@
 
 
 import logging
+import sys
 import numpy as np
 import os
 import torch
@@ -202,8 +203,10 @@ class Hunyuan3DPaintPipeline:
             
         images_prompt = [self.recenter_image(image_prompt) for image_prompt in images_prompt]
 
+        print(f"[paint] delighting {len(images_prompt)} prompt image(s)...", file=sys.stderr, flush=True)
         images_prompt = [self.models['delight_model'](image_prompt) for image_prompt in images_prompt]
 
+        print("[paint] unwrapping UVs...", file=sys.stderr, flush=True)
         mesh = mesh_uv_wrap(mesh)
 
         self.render.load_mesh(mesh)
@@ -219,6 +222,7 @@ class Hunyuan3DPaintPipeline:
         camera_info = [(((azim // 30) + 9) % 12) // {-20: 1, 0: 1, 20: 1, -90: 3, 90: 3}[
             elev] + {-20: 0, 0: 12, 20: 24, -90: 36, 90: 40}[elev] for azim, elev in
                        zip(selected_camera_azims, selected_camera_elevs)]
+        print("[paint] multiview diffusion...", file=sys.stderr, flush=True)
         multiviews = self.models['multiview_model'](images_prompt, normal_maps + position_maps, camera_info)
 
         for i in range(len(multiviews)):
@@ -226,12 +230,14 @@ class Hunyuan3DPaintPipeline:
             multiviews[i] = multiviews[i].resize(
                 (self.config.render_size, self.config.render_size))
 
+        print("[paint] baking texture...", file=sys.stderr, flush=True)
         texture, mask = self.bake_from_multiview(multiviews,
                                                  selected_camera_elevs, selected_camera_azims, selected_view_weights,
                                                  method=self.config.merge_method)
 
         mask_np = (mask.squeeze(-1).cpu().numpy() * 255).astype(np.uint8)
 
+        print("[paint] inpainting...", file=sys.stderr, flush=True)
         texture = self.texture_inpaint(texture, mask_np)
 
         self.render.set_texture(texture)

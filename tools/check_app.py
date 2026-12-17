@@ -78,11 +78,13 @@ for r in range(1, a.rounds + 1):
     mv = shape('/shape_generation', views=views, steps=30)[0]
     check(f'{r} multi-view shape', mv, t)
     t = time.time()
-    out = shape('/generation_all', single)
+    out = shape('/shape_generation', single)
     check(f'{r} shape+texture: shape', out[0], t)
-    check(f'{r} shape+texture: textured', out[1], t, textured=True)
+    out = client.predict(path_of(out[0]), 'tab_img_prompt', None, single, None, None, None, None,
+                         api_name='/textures_generation')
+    check(f'{r} shape+texture: textured', out[0], t, textured=True)
     t = time.time()
-    out = client.predict(handle_file(path_of(mv)), None, views[0], views[1], views[2], None,
+    out = client.predict(handle_file(path_of(mv)), None, views[0], views[1], views[2], None, "", 25,
                          api_name='/texture_generation')
     check(f'{r} texture existing mesh', out[1], t, textured=True)
 

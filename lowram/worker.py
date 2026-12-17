@@ -105,12 +105,12 @@ class Worker:
 
     # --- operations ---
 
-    def text2image(self, folder, caption):
+    def text2image(self, folder, caption, steps=25):
         times = {}
         pipe = self.pipeline(times)
         start = time.time()
         path = str(Path(folder) / 'input_front.png')
-        pipe(caption).save(path)
+        pipe(caption, steps=steps).save(path)
         times['text2image'] = time.time() - start
         return {'image': path, 'time': times}
 
@@ -160,8 +160,10 @@ class Worker:
             from .jobs import read_manifest
             manifest = read_manifest(folder)
             mesh = folder / manifest['reduced_mesh']
-            # As upstream: a generated shape is textured from its main view.
-            prompts = [Image.open(folder / next(iter(manifest['cutouts'].values())))]
+            # All cutout views as prompts, in canonical order (as the Texture
+            # tab does); upstream used only the main view.
+            prompts = [Image.open(folder / manifest['cutouts'][view])
+                       for view in VIEWS if view in manifest['cutouts']]
         else:
             start = time.time()
             prompts = list(self.cut_out(folder, images, force=False).values())
@@ -175,6 +177,7 @@ class Worker:
 
         pipe = self.pipeline(times)
         start = time.time()
+        print(f"[texture] {len(mesh.faces)} faces, {len(prompts)} prompt image(s)", file=sys.stderr, flush=True)
         textured = pipe(mesh, prompts)
         times['texture generation'] = time.time() - start
         if stats:

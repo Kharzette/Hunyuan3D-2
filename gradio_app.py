@@ -125,11 +125,8 @@ def build_model_viewer_html(save_folder, height=660, width=790, textured=False):
     """
 
 
-def _prepare_shape(
-    caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right,
-    steps, guidance_scale, seed, octree_resolution, check_box_rembg, num_chunks, randomize_seed,
-):
-    """Create a job folder holding the inputs; return it with the stage steps and stats."""
+def _validate_shape_inputs(caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right):
+    """Check generation inputs without side effects; return (views, from_text)."""
     views = {'front': mv_image_front, 'back': mv_image_back, 'left': mv_image_left, 'right': mv_image_right}
     views = {k: v for k, v in views.items() if v is not None}
     if views and not _mv_enabled():
@@ -141,6 +138,16 @@ def _prepare_shape(
     from_text = not views and image is None
     if from_text and not args.enable_t23d:
         raise gr.Error("Text to 3D is disabled. Please enable it with `python gradio_app.py --enable_t23d`.")
+    return views, from_text
+
+
+def _prepare_shape(
+    caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right,
+    steps, guidance_scale, seed, octree_resolution, check_box_rembg, num_chunks, randomize_seed,
+):
+    """Create a job folder holding the inputs; return it with the stage steps and stats."""
+    views, from_text = _validate_shape_inputs(
+        caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right)
 
     stage = 'multi' if views else 'single'
     seed = int(randomize_seed_fn(seed, randomize_seed))
@@ -267,35 +274,116 @@ def refresh_meshes():
     return gr.update(choices=choices, value=choices[0][1] if choices else None)
 
 
-def texture_generation(mesh_file, cache_mesh, front, back, left, right):
-    """Texture an uploaded or previously generated mesh."""
+def texture_generation(mesh_file, cache_mesh, front, back, left, right, text_prompt="", t2i_steps=25):
+    """Texture an uploaded or previously generated mesh.
+
+    A non-empty text prompt takes precedence over the image prompts: a
+    front image is generated from it (text2image stage) and used alone.
+    """
     start_time = time.time()
     src = mesh_file or cache_mesh
     if not src:
         raise gr.Error("Choose a recent white mesh or upload a GLB.")
-    if front is None:
-        raise gr.Error("A front image is required for texturing.")
+    text_prompt = (text_prompt or "").strip()
+    if text_prompt:
+        if not args.enable_t23d:
+            raise gr.Error("Text prompts are disabled. Please enable them with `python gradio_app.py --enable_t23d`.")
+    elif front is None:
+        raise gr.Error("A front image is required for texturing, or enter a text prompt.")
     reduced = Path(src).with_name('reduced_mesh.glb')
     mesh = str(reduced) if not mesh_file and reduced.exists() else src
 
     folder = new_job(SAVE_DIR, kind='texture', source_mesh=str(src))
-    images = {}
-    for view, img in (('front', front), ('back', back), ('left', left), ('right', right)):
-        if img is not None:
-            images[view] = os.path.join(folder, f'input_{view}.png')
-            img.save(images[view])
+    if text_prompt:
+        images = {'front': str(Path(folder) / 'input_front.png')}
+        plan = [('text', 'text2image', dict(folder=folder, caption=text_prompt, steps=int(t2i_steps))),
+                ('texture', 'texture', dict(folder=folder, mesh=os.path.abspath(mesh), images=images))]
+    else:
+        images = {}
+        for view, img in (('front', front), ('back', back), ('left', left), ('right', right)):
+            if img is not None:
+                images[view] = os.path.join(folder, f'input_{view}.png')
+                img.save(images[view])
+        plan = [('texture', 'texture', dict(folder=folder, mesh=os.path.abspath(mesh), images=images))]
     update_manifest(folder, inputs={view: os.path.basename(path) for view, path in images.items()})
 
-    result, = run_stages(('texture', 'texture', dict(
-        folder=folder, mesh=os.path.abspath(mesh), images=images)))
+    results = run_stages(*plan)
+    result = results[-1]
     stats = {
         'source_mesh': str(src),
         'num_prompt_images': len(images),
         'number_of_faces': result['number_of_faces'],
         'number_of_vertices': result['number_of_vertices'],
     }
-    _finish_stats(folder, stats, [result], start_time)
+    _finish_stats(folder, stats, results, start_time)
     return result['mesh'], result['mesh'], stats
+
+
+def _validate_textures_inputs(mesh_path, tab, caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right):
+    if not HAS_TEXTUREGEN:
+        raise gr.Error("Texture generation is disabled (--disable_tex).")
+    if not mesh_path:
+        raise gr.Error("Generate a shape first, then texture it.")
+    if tab == 'tab_txt_prompt':
+        if not args.enable_t23d:
+            raise gr.Error("Text prompts are disabled. Please enable them with `python gradio_app.py --enable_t23d`.")
+        if not caption:
+            raise gr.Error("Enter a text prompt to texture from.")
+    elif tab == 'tab_mv_prompt' or (image is None and any([mv_image_front, mv_image_back, mv_image_left, mv_image_right])):
+        if not _mv_enabled():
+            raise gr.Error("Multi-view needs --enable_mv (or launch with --model_path tencent/Hunyuan3D-2mv).")
+        if not any([mv_image_front, mv_image_back, mv_image_left, mv_image_right]):
+            raise gr.Error("Provide at least one view image to texture from.")
+    elif image is None:
+        raise gr.Error("Provide an image to texture from.")
+
+
+def textures_generation(mesh_path, tab, caption, image, mv_image_front, mv_image_back, mv_image_left, mv_image_right):
+    """Texture the mesh currently displayed, prompting from the active tab.
+
+    Prompt source follows the selected prompt tab: text (via the text2image
+    stage), single image, or the supplied multi-view images. The shape is
+    never regenerated here; use Gen Shape for a new mesh.
+    """
+    start = time.time()
+    _validate_textures_inputs(mesh_path, tab, caption, image,
+                              mv_image_front, mv_image_back, mv_image_left, mv_image_right)
+    src = Path(mesh_path)
+    reduced = src.with_name('reduced_mesh.glb')
+    mesh = str(reduced) if reduced.exists() else str(src)
+    folder = new_job(SAVE_DIR, kind='texture', source_mesh=str(src))
+    plan = []
+    if tab == 'tab_txt_prompt':
+        plan.append(('text', 'text2image', dict(folder=folder, caption=caption)))
+        images = {'front': str(Path(folder) / 'input_front.png')}
+    elif tab == 'tab_mv_prompt' or (image is None and any([mv_image_front, mv_image_back, mv_image_left, mv_image_right])):
+        images = {}
+        for view, img in (('front', mv_image_front), ('back', mv_image_back),
+                          ('left', mv_image_left), ('right', mv_image_right)):
+            if img is not None:
+                images[view] = os.path.join(folder, f'input_{view}.png')
+                img.save(images[view])
+    else:
+        images = {'front': os.path.join(folder, 'input_front.png')}
+        image.save(images['front'])
+    update_manifest(folder, inputs={view: os.path.basename(path) for view, path in images.items()})
+    plan.append(('texture', 'texture', dict(folder=folder, mesh=os.path.abspath(mesh), images=images)))
+    results = run_stages(*plan)
+    result = results[-1]
+    stats = {
+        'source_mesh': str(src),
+        'num_prompt_images': len(images),
+        'number_of_faces': result['number_of_faces'],
+        'number_of_vertices': result['number_of_vertices'],
+    }
+    _finish_stats(folder, stats, results, start)
+    return (
+        gr.update(value=result['mesh']),
+        build_model_viewer_html(folder, height=HTML_HEIGHT, width=HTML_WIDTH, textured=True),
+        stats,
+        gr.update(interactive=True),
+        gr.update(interactive=True),
+    )
 
 
 def build_texture_app():
@@ -309,6 +397,12 @@ def build_texture_app():
                                          value=choices[0][1] if choices else None)
                 refresh_btn = gr.Button(value="Refresh list", min_width=100)
                 mesh_file = gr.File(label="...or upload a white-mesh GLB", file_types=[".glb"], type="filepath")
+                text_prompt = gr.Textbox(label="Text prompt (optional)", lines=2,
+                                         placeholder="e.g. a mossy stone golem, studio photo",
+                                         info="If set, an image is generated from this text and used as the front prompt instead of the images below.")
+                t2i_steps = gr.Slider(minimum=10, maximum=50, value=25, step=1,
+                                      label="Text-to-image steps",
+                                      info="Steps for the text2image stage when a text prompt is set (25 is the HunyuanDiT default).")
                 with gr.Row():
                     front = gr.Image(label='Front (required)', type='pil', image_mode='RGBA', height=160)
                     back = gr.Image(label='Back (optional)', type='pil', image_mode='RGBA', height=160)
@@ -323,7 +417,7 @@ def build_texture_app():
         refresh_btn.click(refresh_meshes, outputs=[cache_mesh])
         btn.click(
             texture_generation,
-            inputs=[mesh_file, cache_mesh, front, back, left, right],
+            inputs=[mesh_file, cache_mesh, front, back, left, right, text_prompt, t2i_steps],
             outputs=[viewer, file_out, stats],
         )
     return demo
@@ -367,7 +461,7 @@ def build_app():
                         caption = gr.Textbox(label='Text Prompt',
                                              placeholder='HunyuanDiT will be used to generate image.',
                                              info='Example: A 3D model of a cute cat, white background')
-                    with gr.Tab('MultiView Prompt', visible=_mv_enabled()) as tab_mv:
+                    with gr.Tab('MultiView Prompt', id='tab_mv_prompt', visible=_mv_enabled()) as tab_mv:
                         # gr.Label('Please upload at least one front image.')
                         with gr.Row():
                             mv_image_front = gr.Image(label='Front', type='pil', image_mode='RGBA', height=140,
@@ -382,9 +476,10 @@ def build_app():
 
                 with gr.Row():
                     btn = gr.Button(value='Gen Shape', variant='primary', min_width=100)
-                    btn_all = gr.Button(value='Gen Textured Shape',
+                    btn_all = gr.Button(value='Gen Textures',
                                         variant='primary',
                                         visible=HAS_TEXTUREGEN,
+                                        interactive=False,
                                         min_width=100)
 
                 with gr.Group():
@@ -481,8 +576,23 @@ def build_app():
         if _mv_enabled():
             tab_mv.select(fn=lambda: gr.update(selected='tab_mv_gallery'), outputs=gallery)
 
+        # Buttons lock while a generation runs. Gradio has no finally hook:
+        # if the generation itself fails they stay locked until reload.
+        # The lock handler validates inputs first, so bad inputs (the common
+        # failure) raise before locking and leave the buttons as they were.
+        def _lock_buttons(*inputs):
+            _validate_shape_inputs(*inputs[:6])
+            return gr.update(interactive=False), gr.update(interactive=False)
+
+        def _gen_shape(*inputs):
+            return (*shape_generation(*inputs), gr.update(interactive=True), gr.update(interactive=True))
+
+        def _lock_textures(mesh_path, tab, *inputs):
+            _validate_textures_inputs(mesh_path, tab, *inputs)
+            return gr.update(interactive=False), gr.update(interactive=False)
+
         btn.click(
-            shape_generation,
+            _lock_buttons,
             inputs=[
                 caption,
                 image,
@@ -498,7 +608,26 @@ def build_app():
                 num_chunks,
                 randomize_seed,
             ],
-            outputs=[file_out, html_gen_mesh, stats, seed]
+            outputs=[btn, btn_all],
+        ).then(
+            _gen_shape,
+            inputs=[
+                caption,
+                image,
+                mv_image_front,
+                mv_image_back,
+                mv_image_left,
+                mv_image_right,
+                num_steps,
+                cfg_scale,
+                seed,
+                octree_resolution,
+                check_box_rembg,
+                num_chunks,
+                randomize_seed,
+            ],
+            outputs=[file_out, html_gen_mesh, stats, seed, btn, btn_all],
+            api_name="shape_generation",
         ).then(
             lambda: (gr.update(visible=False, value=False), gr.update(interactive=True), gr.update(interactive=True),
                      gr.update(interactive=False)),
@@ -509,23 +638,15 @@ def build_app():
         )
 
         btn_all.click(
-            generation_all,
-            inputs=[
-                caption,
-                image,
-                mv_image_front,
-                mv_image_back,
-                mv_image_left,
-                mv_image_right,
-                num_steps,
-                cfg_scale,
-                seed,
-                octree_resolution,
-                check_box_rembg,
-                num_chunks,
-                randomize_seed,
-            ],
-            outputs=[file_out, file_out2, html_gen_mesh, stats, seed]
+            _lock_textures,
+            inputs=[file_out, tabs_prompt, caption, image,
+                    mv_image_front, mv_image_back, mv_image_left, mv_image_right],
+            outputs=[btn, btn_all],
+        ).then(
+            textures_generation,
+            inputs=[file_out, tabs_prompt, caption, image,
+                    mv_image_front, mv_image_back, mv_image_left, mv_image_right],
+            outputs=[file_out2, html_gen_mesh, stats, btn, btn_all]
         ).then(
             lambda: (gr.update(visible=True, value=True), gr.update(interactive=False), gr.update(interactive=True),
                      gr.update(interactive=False)),
@@ -600,11 +721,18 @@ def main(argv=None):
     parser.add_argument('--device', type=str, default='cuda')
     parser.add_argument('--mc_algo', type=str, default='mc')
     parser.add_argument('--cache-path', type=str, default='gradio_cache')
-    parser.add_argument('--enable_t23d', action='store_true')
-    parser.add_argument('--enable_mv', action='store_true',
-                        help='Also enable the MultiView tab alongside single-image/text. '
-                             'Uses a second Hunyuan3D-2mv shape pipeline, loaded lazily on '
-                             'first multi-view generation (weights download then).')
+    # Tabs are on by default: workers load lazily, so enabling a tab costs
+    # nothing until first use (which downloads its weights then). The --no-
+    # forms remain for constrained installs that must not offer them.
+    parser.add_argument('--enable_t23d', action=argparse.BooleanOptionalAction, default=True,
+                        help='Enable the Text Prompt tab (text-to-image in a worker '
+                             'subprocess, loaded lazily on first use; weights download '
+                             'then). Disable with --no-enable_t23d.')
+    parser.add_argument('--enable_mv', action=argparse.BooleanOptionalAction, default=True,
+                        help='Enable the MultiView tab alongside single-image/text '
+                             '(default). Uses a second Hunyuan3D-2mv shape pipeline, '
+                             'loaded lazily on first multi-view generation (weights '
+                             'download then). Disable with --no-enable_mv.')
     parser.add_argument('--mv_model_path', type=str, default='tencent/Hunyuan3D-2mv')
     parser.add_argument('--mv_subfolder', type=str, default='hunyuan3d-dit-v2-mv',
                         help='Use hunyuan3d-dit-v2-mv-turbo for the fast (5-step) variant.')
@@ -665,8 +793,7 @@ def main(argv=None):
         demo = build_texture_app()
     elif HAS_TEXTUREGEN:
         demo = gr.TabbedInterface([build_app(), build_texture_app()], ['Generate', 'Texture a Mesh'],
-                                  title='Hunyuan-3D-2.0', theme=gr.themes.Base(), css=CUSTOM_CSS,
-                                  analytics_enabled=False)
+                                  title='Hunyuan-3D-2.0', analytics_enabled=False)
     else:
         demo = build_app()
     app = gr.mount_gradio_app(app, demo, path="/", allowed_paths=[SAVE_DIR])
