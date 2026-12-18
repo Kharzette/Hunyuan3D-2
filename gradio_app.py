@@ -269,9 +269,15 @@ def list_white_meshes():
             for p in meshes]
 
 
-def refresh_meshes():
+def refresh_meshes(mesh_file=None):
     choices = list_white_meshes()
-    return gr.update(choices=choices, value=choices[0][1] if choices else None)
+    value = choices[0][1] if choices else None
+    return gr.update(choices=choices, value=value), gr.update(value=mesh_file or value)
+
+
+def _preview_mesh(mesh_file, cache_mesh):
+    """Show the selected white mesh in the viewer before texturing."""
+    return gr.update(value=mesh_file or cache_mesh)
 
 
 def texture_generation(mesh_file, cache_mesh, front, back, left, right, text_prompt="", t2i_steps=25):
@@ -414,7 +420,9 @@ def build_texture_app():
             with gr.Column(scale=2):
                 viewer = gr.Model3D(label='Textured Mesh', height=640)
                 file_out = gr.File(label="Textured GLB")
-        refresh_btn.click(refresh_meshes, outputs=[cache_mesh])
+        refresh_btn.click(refresh_meshes, inputs=[mesh_file], outputs=[cache_mesh, viewer])
+        mesh_file.change(_preview_mesh, inputs=[mesh_file, cache_mesh], outputs=[viewer])
+        cache_mesh.change(_preview_mesh, inputs=[mesh_file, cache_mesh], outputs=[viewer])
         btn.click(
             texture_generation,
             inputs=[mesh_file, cache_mesh, front, back, left, right, text_prompt, t2i_steps],
