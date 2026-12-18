@@ -72,7 +72,10 @@ class Worker:
 
     def _load_text(self):
         from hy3dgen.text2image import HunyuanDiTPipeline
-        return HunyuanDiTPipeline(self.config['t2i_model_path'], device=self.config['device'])
+        pipe = HunyuanDiTPipeline(self.config['t2i_model_path'], device=self.config['device'])
+        if self.config['low_vram_mode']:
+            pipe.pipe.enable_model_cpu_offload()
+        return pipe
 
     # --- helpers ---
 
