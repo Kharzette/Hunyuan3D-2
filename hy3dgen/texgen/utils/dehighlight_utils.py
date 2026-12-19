@@ -34,7 +34,10 @@ class Light_Shadow_Remover():
         # Bar on: tqdm to stderr (the worker inherits it); upstream hid it.
         pipeline.set_progress_bar_config(disable=False)
 
-        self.pipeline = pipeline.to(self.device, torch.float16)
+        if getattr(config, 'cpu_offload', False):
+            self.pipeline = pipeline  # weights stay on CPU; offload hooks stage them
+        else:
+            self.pipeline = pipeline.to(self.device, torch.float16)
     
     def recorrect_rgb(self, src_image, target_image, alpha_channel, scale=0.95):
         

@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 class Hunyuan3DTexGenConfig:
 
-    def __init__(self, light_remover_ckpt_path, multiview_ckpt_path, subfolder_name, view_weights=None):
+    def __init__(self, light_remover_ckpt_path, multiview_ckpt_path, subfolder_name, view_weights=None, cpu_offload=False):
         self.device = 'cuda'
         self.light_remover_ckpt_path = light_remover_ckpt_path
         self.multiview_ckpt_path = multiview_ckpt_path
@@ -57,11 +57,15 @@ class Hunyuan3DTexGenConfig:
 
         self.pipe_dict = {'hunyuan3d-paint-v2-0': 'hunyuanpaint', 'hunyuan3d-paint-v2-0-turbo': 'hunyuanpaint-turbo'}
         self.pipe_name = self.pipe_dict[subfolder_name]
+        # cpu_offload: keep weights on CPU at load (a 4 GiB card cannot
+        # hold the 3.7 GB fp16 multiview UNet even transiently) and let
+        # diffusers offload hooks stage them at run time.
+        self.cpu_offload = cpu_offload
 
 
 class Hunyuan3DPaintPipeline:
     @classmethod
-    def from_pretrained(cls, model_path, subfolder='hunyuan3d-paint-v2-0-turbo', view_weights=None):
+    def from_pretrained(cls, model_path, subfolder='hunyuan3d-paint-v2-0-turbo', view_weights=None, cpu_offload=False):
         original_model_path = model_path
         if not os.path.exists(model_path):
             # try local path
@@ -83,17 +87,17 @@ class Hunyuan3DPaintPipeline:
                     )
                     delight_model_path = os.path.join(model_path, 'hunyuan3d-delight-v2-0')
                     multiview_model_path = os.path.join(model_path, subfolder)
-                    return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights))
+                    return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights, cpu_offload=cpu_offload))
                 except Exception:
                     import traceback
                     traceback.print_exc()
                     raise RuntimeError(f"Something wrong while loading {model_path}")
             else:
-                return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights))
+                return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights, cpu_offload=cpu_offload))
         else:
             delight_model_path = os.path.join(model_path, 'hunyuan3d-delight-v2-0')
             multiview_model_path = os.path.join(model_path, subfolder)
-            return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights))
+            return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights, cpu_offload=cpu_offload))
             
     def __init__(self, config):
         self.config = config
@@ -114,7 +118,12 @@ class Hunyuan3DPaintPipeline:
 
     def enable_model_cpu_offload(self, gpu_id: Optional[int] = None, device: Union[torch.device, str] = "cuda"):
         self.models['delight_model'].pipeline.enable_model_cpu_offload(gpu_id=gpu_id, device=device)
-        self.models['multiview_model'].pipeline.enable_model_cpu_offload(gpu_id=gpu_id, device=device)
+        if getattr(self.config, 'cpu_offload', False):
+            # The multiview UNet alone (3.7 GB fp16) nearly fills a 4 GiB
+            # card, so stage it layer by layer instead of module by module.
+            self.models['multiview_model'].pipeline.enable_sequential_cpu_offload(gpu_id=gpu_id, device=device)
+        else:
+            self.models['multiview_model'].pipeline.enable_model_cpu_offload(gpu_id=gpu_id, device=device)
 
     def render_normal_multiview(self, camera_elevs, camera_azims, use_abs_coor=True):
         normal_maps = []

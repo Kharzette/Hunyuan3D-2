@@ -42,7 +42,8 @@ class Multiview_Diffusion_Net():
         if lean_unet:
             from ..hunyuanpaint.unet.modules import UNet2p5DConditionModel
             pipeline.register_modules(unet=UNet2p5DConditionModel.from_pretrained(
-                os.path.join(multiview_ckpt_path, 'unet'), torch_dtype=torch.float16, device=self.device))
+                os.path.join(multiview_ckpt_path, 'unet'), torch_dtype=torch.float16,
+                device='cpu' if getattr(config, 'cpu_offload', False) else self.device))
 
         if config.pipe_name in ['hunyuanpaint']:
             pipeline.scheduler = EulerAncestralDiscreteScheduler.from_config(pipeline.scheduler.config,
@@ -56,7 +57,10 @@ class Multiview_Diffusion_Net():
         # Bar on: tqdm writes to stderr, which Jabartik's worker inherits
         # (the JSON protocol uses a dup'd stdout fd). Turned off upstream.
         pipeline.set_progress_bar_config(disable=False)
-        self.pipeline = pipeline.to(self.device)
+        if getattr(config, 'cpu_offload', False):
+            self.pipeline = pipeline  # weights stay on CPU; offload hooks stage them
+        else:
+            self.pipeline = pipeline.to(self.device)
         # Decode latents slice-by-slice: one batched decode of every
         # camera view OOMs at the decoder upsampling blocks when the
         # models already fill VRAM (768 MiB alloc failure observed).
