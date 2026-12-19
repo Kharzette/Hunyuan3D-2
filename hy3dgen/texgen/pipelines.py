@@ -33,14 +33,22 @@ logger = logging.getLogger(__name__)
 
 class Hunyuan3DTexGenConfig:
 
-    def __init__(self, light_remover_ckpt_path, multiview_ckpt_path, subfolder_name):
+    def __init__(self, light_remover_ckpt_path, multiview_ckpt_path, subfolder_name, view_weights=None):
         self.device = 'cuda'
         self.light_remover_ckpt_path = light_remover_ckpt_path
         self.multiview_ckpt_path = multiview_ckpt_path
 
         self.candidate_camera_azims = [0, 90, 180, 270, 0, 180]
         self.candidate_camera_elevs = [0, 0, 0, 0, 90, -90]
-        self.candidate_view_weights = [1, 0.1, 0.5, 0.1, 0.05, 0.05]
+        # Bake weights per candidate view (front, left, back, right, top, bottom).
+        # The upstream default downweights the sides hard, so only the front
+        # view contributes real detail to the bake.
+        if view_weights is not None:
+            if len(view_weights) != 6:
+                raise ValueError('view_weights must have 6 entries (front, left, back, right, top, bottom)')
+            self.candidate_view_weights = [float(w) for w in view_weights]
+        else:
+            self.candidate_view_weights = [1, 0.1, 0.5, 0.1, 0.05, 0.05]
 
         self.render_size = 2048
         self.texture_size = 2048
@@ -53,7 +61,7 @@ class Hunyuan3DTexGenConfig:
 
 class Hunyuan3DPaintPipeline:
     @classmethod
-    def from_pretrained(cls, model_path, subfolder='hunyuan3d-paint-v2-0-turbo'):
+    def from_pretrained(cls, model_path, subfolder='hunyuan3d-paint-v2-0-turbo', view_weights=None):
         original_model_path = model_path
         if not os.path.exists(model_path):
             # try local path
@@ -75,17 +83,17 @@ class Hunyuan3DPaintPipeline:
                     )
                     delight_model_path = os.path.join(model_path, 'hunyuan3d-delight-v2-0')
                     multiview_model_path = os.path.join(model_path, subfolder)
-                    return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder))
+                    return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights))
                 except Exception:
                     import traceback
                     traceback.print_exc()
                     raise RuntimeError(f"Something wrong while loading {model_path}")
             else:
-                return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder))
+                return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights))
         else:
             delight_model_path = os.path.join(model_path, 'hunyuan3d-delight-v2-0')
             multiview_model_path = os.path.join(model_path, subfolder)
-            return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder))
+            return cls(Hunyuan3DTexGenConfig(delight_model_path, multiview_model_path, subfolder, view_weights=view_weights))
             
     def __init__(self, config):
         self.config = config

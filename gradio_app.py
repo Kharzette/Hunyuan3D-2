@@ -720,8 +720,8 @@ def main(argv=None):
     parser.add_argument("--model_path", type=str, default='tencent/Hunyuan3D-2mini')
     parser.add_argument("--subfolder", type=str, default='hunyuan3d-dit-v2-mini-turbo')
     parser.add_argument("--texgen_model_path", type=str, default='tencent/Hunyuan3D-2')
-    parser.add_argument('--texgen_subfolder', type=str, default='hunyuan3d-paint-v2-0-turbo',
-                        help='Use hunyuan3d-paint-v2-0 for the standard (slower) paint model.')
+    parser.add_argument('--texgen_subfolder', type=str, default='hunyuan3d-paint-v2-0',
+                        help='Paint model (default). Standard is slower, but its side/back views carry detail; use hunyuan3d-paint-v2-0-turbo for the fast variant.')
     parser.add_argument('--texture_only', action='store_true',
                         help='Only show the tab that textures an existing mesh.')
     parser.add_argument('--port', type=int, default=8080)
@@ -749,6 +749,8 @@ def main(argv=None):
     parser.add_argument('--compile', action='store_true')
     parser.add_argument('--low_vram_mode', action='store_true',
                         help='Offload texture models to the CPU between uses: less VRAM, more RAM.')
+    parser.add_argument('--texgen_view_weights', type=str, default='1,1,1,1,0.05,0.05',
+        help='Bake weights for the 6 candidate views (front,left,back,right,top,bottom), comma-separated. Default is the tested 1,1,1,1,0.05,0.05 (angle falloff does the rest); upstream used 1,0.1,0.5,0.1,0.05,0.05.')
     args = parser.parse_args(argv)
 
     SAVE_DIR = os.path.abspath(args.cache_path)
@@ -784,6 +786,10 @@ def main(argv=None):
         'model_path', 'subfolder', 'mv_model_path', 'mv_subfolder', 'texgen_model_path', 'texgen_subfolder',
         'device', 'mc_algo', 'enable_flashvdm', 'compile', 'low_vram_mode')}
     CONFIG['t2i_model_path'] = 'Tencent-Hunyuan/HunyuanDiT-v1.1-Diffusers-Distilled'
+    if args.texgen_view_weights:
+        CONFIG['texgen_view_weights'] = [float(w) for w in args.texgen_view_weights.split(',')]
+        if len(CONFIG['texgen_view_weights']) != 6:
+            parser.error('--texgen_view_weights needs 6 comma-separated numbers')
     if MV_MODE:  # a pure multi-view launch: the main model is the multi-view one
         CONFIG['mv_model_path'], CONFIG['mv_subfolder'] = args.model_path, args.subfolder
     RUNNER = StageRunner(CONFIG)

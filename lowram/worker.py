@@ -65,7 +65,8 @@ class Worker:
     def _load_texture(self):
         from hy3dgen.texgen import Hunyuan3DPaintPipeline
         pipe = Hunyuan3DPaintPipeline.from_pretrained(
-            self.config['texgen_model_path'], subfolder=self.config['texgen_subfolder'])
+            self.config['texgen_model_path'], subfolder=self.config['texgen_subfolder'],
+            view_weights=self.config.get('texgen_view_weights'))
         if self.config['low_vram_mode']:
             pipe.enable_model_cpu_offload()
         return pipe
