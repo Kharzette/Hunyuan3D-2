@@ -78,10 +78,33 @@ class Worker:
         return pipe
 
     def _load_text(self):
+        import torch
         from hy3dgen.text2image import HunyuanDiTPipeline
-        pipe = HunyuanDiTPipeline(self.config['t2i_model_path'], device=self.config['device'])
-        if self.config['low_vram_mode']:
-            pipe.pipe.enable_model_cpu_offload()
+        low = bool(self.config.get('low_vram_mode'))
+        pipe = HunyuanDiTPipeline(self.config['t2i_model_path'], device=self.config['device'],
+                                  cpu_offload=low)
+        if low:
+            # The transformer (5.7 GB) and mT5 encoder (6.3 GB) each fill
+            # a 4 GiB card whole: small cards stream layer by layer,
+            # larger ones keep the faster module-level offload.
+            small = torch.cuda.is_available() and \
+                torch.cuda.get_device_properties(0).total_memory < 8e9
+            if small:
+                pipe.pipe.enable_sequential_cpu_offload()
+                # HunyuanDiTAttentionPool reads its Linear weights
+                # functionally (F.multi_head_attention_forward), so the
+                # sequential hooks never load them and the transformer
+                # dies on a meta tensor. The pooler is ~9 MB: keep it
+                # resident instead.
+                try:
+                    from accelerate.hooks import remove_hook_from_module
+                    pooler = pipe.pipe.transformer.time_extra_emb.pooler
+                    remove_hook_from_module(pooler, recurse=True)
+                    pooler.to(torch.device(self.config['device']))
+                except AttributeError:
+                    pass
+            else:
+                pipe.pipe.enable_model_cpu_offload()
         return pipe
 
     # --- helpers ---

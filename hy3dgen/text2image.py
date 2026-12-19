@@ -31,15 +31,20 @@ class HunyuanDiTPipeline:
     def __init__(
         self,
         model_path="Tencent-Hunyuan/HunyuanDiT-v1.1-Diffusers-Distilled",
-        device='cuda'
+        device='cuda',
+        cpu_offload=False
     ):
         self.device = device
-        self.pipe = AutoPipelineForText2Image.from_pretrained(
+        pipe = AutoPipelineForText2Image.from_pretrained(
             model_path,
             torch_dtype=torch.float16,
             enable_pag=True,
             pag_applied_layers=["blocks.(16|17|18|19)"]
-        ).to(device)
+        )
+        # cpu_offload: keep weights on the CPU at load (the transformer
+        # and mT5 encoder each exceed a 4 GiB card on their own); the
+        # worker installs offload hooks afterwards.
+        self.pipe = pipe if cpu_offload else pipe.to(device)
         # Tiled VAE decode: the single 1024px decode OOMs at the decoder
         # upsampling blocks with the transformer still resident (same
         # failure as the paint pipeline). Slicing alone is a no-op at
@@ -52,12 +57,20 @@ class HunyuanDiTPipeline:
                        "糟糕的比例,多余的肢体,克隆的脸,毁容,恶心的比例,畸形的肢体,缺失的手臂,缺失的腿," \
                        "额外的手臂,额外的腿,融合的手指,手指太多,长脖子"
 
+    def _gen_device(self):
+        # Under sequential CPU offload pipe.device can report 'meta';
+        # generators need the real execution device.
+        device = getattr(self.pipe, '_execution_device', None) or self.pipe.device
+        if torch.device(device).type == 'meta':
+            device = torch.device(self.device)
+        return device
+
     def compile(self):
         # accelarate hunyuan-dit transformer,first inference will cost long time
         torch.set_float32_matmul_precision('high')
         self.pipe.transformer = torch.compile(self.pipe.transformer, fullgraph=True)
         # self.pipe.vae.decode = torch.compile(self.pipe.vae.decode, fullgraph=True)
-        generator = torch.Generator(device=self.pipe.device)  # infer once for hot-start
+        generator = torch.Generator(device=self._gen_device())  # infer once for hot-start
         out_img = self.pipe(
             prompt='美少女战士',
             negative_prompt='模糊',
@@ -72,7 +85,7 @@ class HunyuanDiTPipeline:
     @torch.no_grad()
     def __call__(self, prompt, seed=0, steps=25):
         seed_everything(seed)
-        generator = torch.Generator(device=self.pipe.device)
+        generator = torch.Generator(device=self._gen_device())
         generator = generator.manual_seed(int(seed))
         out_img = self.pipe(
             prompt=prompt[:60] + self.pos_txt,
