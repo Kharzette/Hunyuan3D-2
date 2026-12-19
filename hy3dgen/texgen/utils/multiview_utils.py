@@ -67,6 +67,28 @@ class Multiview_Diffusion_Net():
         if hasattr(pipeline.vae, 'enable_slicing'):
             pipeline.vae.enable_slicing()
 
+        # The custom pipeline reads unet.learned_text_clip_gen directly
+        # (outside any forward pass), so under sequential CPU offload it
+        # stays a meta tensor and encode_prompt dies copying it out.
+        # Stash the real weights now, while everything is materialised.
+        self._text_clip_gen_cpu = None
+        try:
+            param = self.pipeline.unet.unet.learned_text_clip_gen
+            self._text_clip_gen_cpu = param.detach().cpu().clone()
+        except AttributeError:
+            pass
+
+    def _materialise_text_clip_gen(self, device):
+        if self._text_clip_gen_cpu is None:
+            return
+        try:
+            holder = self.pipeline.unet.unet
+            if holder.learned_text_clip_gen.is_meta:
+                holder.learned_text_clip_gen = torch.nn.Parameter(
+                    self._text_clip_gen_cpu.to(device), requires_grad=False)
+        except AttributeError:
+            pass
+
     def seed_everything(self, seed):
         random.seed(seed)
         np.random.seed(seed)
@@ -104,6 +126,8 @@ class Multiview_Diffusion_Net():
         # with slot 0, so extra views were indistinguishable to the model
         # and backs/lefts came out untextured.
         camera_info_ref = [list(range(len(input_images)))]
+        self._materialise_text_clip_gen(gen_device)
+
         kwargs['width'] = self.view_size
         kwargs['height'] = self.view_size
         kwargs['num_in_batch'] = num_view
