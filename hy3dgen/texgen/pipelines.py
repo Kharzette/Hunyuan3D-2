@@ -30,6 +30,24 @@ from .utils.uv_warp_utils import mesh_uv_wrap
 
 logger = logging.getLogger(__name__)
 
+def _maybe_disable_cudnn(cpu_offload):
+    """cuDNN 9 (bundled with torch 2.6) ships no convolution engines for
+    Maxwell (sm_52, e.g. GTX 980): every conv fails with 'GET was unable
+    to find an engine'. Pascal and later are fine. On such a card, fall
+    back to ATen's native conv for this process -- slower, but it runs.
+    Only applied on the cpu_offload path, and the texture worker is its
+    own process, so other workers keep cuDNN."""
+    if not cpu_offload or not torch.cuda.is_available():
+        return False
+    if torch.cuda.get_device_capability() >= (6, 0):
+        return False
+    torch.backends.cudnn.enabled = False
+    print('[paint] pre-Pascal GPU: cuDNN 9 has no conv engines for it, '
+          'using native conv fallback (slower)', file=sys.stderr, flush=True)
+    return True
+
+
+
 
 class Hunyuan3DTexGenConfig:
 
@@ -101,6 +119,7 @@ class Hunyuan3DPaintPipeline:
             
     def __init__(self, config):
         self.config = config
+        _maybe_disable_cudnn(getattr(config, 'cpu_offload', False))
         self.models = {}
         self.render = MeshRender(
             default_resolution=self.config.render_size,
