@@ -143,7 +143,13 @@ class Hunyuan3DPaintPipeline:
         if getattr(self.config, 'cpu_offload', False):
             # The multiview UNet alone (3.7 GB fp16) nearly fills a 4 GiB
             # card, so stage it layer by layer instead of module by module.
-            self.models['multiview_model'].pipeline.enable_sequential_cpu_offload(gpu_id=gpu_id, device=device)
+            # Keep the small components resident, though: in some
+            # accelerate versions the sequential hooks fail to materialise
+            # the text encoder before encode_prompt runs ('Cannot copy
+            # out of meta tensor'), and text encoder + VAE cost <0.5 GB.
+            mv_pipe = self.models['multiview_model'].pipeline
+            mv_pipe._exclude_from_cpu_offload = ['text_encoder', 'vae']
+            mv_pipe.enable_sequential_cpu_offload(gpu_id=gpu_id, device=device)
         else:
             self.models['multiview_model'].pipeline.enable_model_cpu_offload(gpu_id=gpu_id, device=device)
 
