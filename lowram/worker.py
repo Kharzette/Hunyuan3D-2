@@ -40,7 +40,10 @@ class Worker:
     def _load_shape(self, model_path, subfolder):
         from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
         c = self.config
-        kwargs = dict(subfolder=subfolder, use_safetensors=True, device=c['device'])
+        # Low-VRAM: stage weights on the CPU (the loader otherwise places
+        # every module straight onto the GPU) and offload per module.
+        kwargs = dict(subfolder=subfolder, use_safetensors=True,
+                      device='cpu' if c['low_vram_mode'] else c['device'])
         try:
             pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_path, variant='fp16', **kwargs)
         except FileNotFoundError as e:
@@ -52,6 +55,8 @@ class Worker:
             pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(model_path, variant=None, **kwargs)
         if c['enable_flashvdm']:
             pipe.enable_flashvdm(mc_algo='mc' if c['device'] in ('cpu', 'mps') else c['mc_algo'])
+        if c['low_vram_mode']:
+            pipe.enable_model_cpu_offload()
         if c['compile']:
             pipe.compile()
         return pipe
