@@ -41,6 +41,9 @@ def _maybe_disable_cudnn(cpu_offload):
         return False
     if torch.cuda.get_device_capability() >= (6, 0):
         return False
+    cudnn_version = torch.backends.cudnn.version()
+    if cudnn_version is not None and cudnn_version < 90000:
+        return False  # cuDNN 8 still ships Maxwell engines; keep them
     torch.backends.cudnn.enabled = False
     print('[paint] pre-Pascal GPU: cuDNN 9 has no conv engines for it, '
           'using native conv fallback (slower)', file=sys.stderr, flush=True)
