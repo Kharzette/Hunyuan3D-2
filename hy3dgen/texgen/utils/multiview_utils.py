@@ -69,31 +69,20 @@ class Multiview_Diffusion_Net():
 
         # The custom pipeline and the UNet's outer forward read the
         # learned_text_clip_* embeddings directly (outside the inner
-        # UNet's forward), so under sequential CPU offload they stay meta
-        # tensors and the run dies copying them out. Stash the real
-        # weights now, while everything is materialised.
-        self._learned_embeds_cpu = {}
-        try:
-            holder = self.pipeline.unet.unet
-            for name in ('learned_text_clip_gen', 'learned_text_clip_ref'):
-                param = getattr(holder, name)
-                self._learned_embeds_cpu[name] = param.detach().cpu().clone()
-        except AttributeError:
-            pass
-
-    def _materialise_text_clip_gen(self, device):
-        # The ref embedding is read once per call (its outputs are cached
-        # in condition_embed_dict), so restoring both up front suffices.
-        if not self._learned_embeds_cpu:
-            return
-        try:
-            holder = self.pipeline.unet.unet
-            for name, cpu_tensor in self._learned_embeds_cpu.items():
-                if getattr(holder, name).is_meta:
-                    setattr(holder, name, torch.nn.Parameter(
-                        cpu_tensor.to(device), requires_grad=False))
-        except AttributeError:
-            pass
+        # UNet's forward, and the ref one on every denoising step), so
+        # under sequential CPU offload the hooks keep returning them to
+        # meta and the run dies copying them out. Take them out of the
+        # parameter registry instead: as plain CPU tensor attributes the
+        # hooks ignore them, and every consumer already copies its
+        # inputs to the execution device. They are 158 KB each.
+        if getattr(config, 'cpu_offload', False):
+            try:
+                holder = self.pipeline.unet.unet
+                for name in ('learned_text_clip_gen', 'learned_text_clip_ref'):
+                    tensor = holder._parameters.pop(name).detach().cpu()
+                    holder.__dict__[name] = tensor
+            except AttributeError:
+                pass
 
     def seed_everything(self, seed):
         random.seed(seed)
@@ -132,8 +121,6 @@ class Multiview_Diffusion_Net():
         # with slot 0, so extra views were indistinguishable to the model
         # and backs/lefts came out untextured.
         camera_info_ref = [list(range(len(input_images)))]
-        self._materialise_text_clip_gen(gen_device)
-
         kwargs['width'] = self.view_size
         kwargs['height'] = self.view_size
         kwargs['num_in_batch'] = num_view
