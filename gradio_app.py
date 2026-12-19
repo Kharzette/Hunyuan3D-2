@@ -461,6 +461,9 @@ def build_app():
 
         with gr.Row():
             with gr.Column(scale=3):
+                # Gradio 6 rejects a Tabs object as an event input; track
+                # the selected prompt tab in a State via select events.
+                prompt_tab_state = gr.State('tab_img_prompt')
                 with gr.Tabs(selected='tab_img_prompt') as tabs_prompt:
                     with gr.Tab('Image Prompt', id='tab_img_prompt', visible=not MV_MODE) as tab_ip:
                         image = gr.Image(label='Image', type='pil', image_mode='RGBA', height=290)
@@ -481,6 +484,10 @@ def build_app():
                                                      min_width=100, elem_classes='mv-image')
                             mv_image_right = gr.Image(label='Right', type='pil', image_mode='RGBA', height=140,
                                                       min_width=100, elem_classes='mv-image')
+
+                tab_ip.select(lambda: 'tab_img_prompt', outputs=[prompt_tab_state])
+                tab_tp.select(lambda: 'tab_txt_prompt', outputs=[prompt_tab_state])
+                tab_mv.select(lambda: 'tab_mv_prompt', outputs=[prompt_tab_state])
 
                 with gr.Row():
                     btn = gr.Button(value='Gen Shape', variant='primary', min_width=100)
@@ -647,12 +654,12 @@ def build_app():
 
         btn_all.click(
             _lock_textures,
-            inputs=[file_out, tabs_prompt, caption, image,
+            inputs=[file_out, prompt_tab_state, caption, image,
                     mv_image_front, mv_image_back, mv_image_left, mv_image_right],
             outputs=[btn, btn_all],
         ).then(
             textures_generation,
-            inputs=[file_out, tabs_prompt, caption, image,
+            inputs=[file_out, prompt_tab_state, caption, image,
                     mv_image_front, mv_image_back, mv_image_left, mv_image_right],
             outputs=[file_out2, html_gen_mesh, stats, btn, btn_all]
         ).then(
