@@ -213,9 +213,18 @@ class Hunyuan3DPaintPipeline:
 
         print(f"[paint] delighting {len(images_prompt)} prompt image(s)...", file=sys.stderr, flush=True)
         images_prompt = [self.models['delight_model'](image_prompt) for image_prompt in images_prompt]
+        # Debug dump (env-gated): inspect delight / generated views / bake.
+        _dbg = os.environ.get("HUNYUAN_PAINT_DEBUG_DIR")
+        if _dbg:
+            os.makedirs(_dbg, exist_ok=True)
+            for _i, _im in enumerate(images_prompt):
+                _im.save(os.path.join(_dbg, f"delight_{_i}.png"))
 
-        print("[paint] unwrapping UVs...", file=sys.stderr, flush=True)
-        mesh = mesh_uv_wrap(mesh)
+        if getattr(getattr(mesh, 'visual', None), 'uv', None) is None:
+            print("[paint] unwrapping UVs...", file=sys.stderr, flush=True)
+            mesh = mesh_uv_wrap(mesh)
+        # else: caller supplied a fixed unwrap (multi-pass tools composite
+        # several paint runs that must share one atlas layout).
 
         self.render.load_mesh(mesh)
 
@@ -238,11 +247,24 @@ class Hunyuan3DPaintPipeline:
             multiviews[i] = multiviews[i].resize(
                 (self.config.render_size, self.config.render_size))
 
+        if _dbg:
+            for _i, (_view, _az, _el) in enumerate(zip(multiviews, selected_camera_azims, selected_camera_elevs)):
+                _view.save(os.path.join(_dbg, f"genview_{_i}_az{_az}_el{_el}.png"))
         print("[paint] baking texture...", file=sys.stderr, flush=True)
         texture, mask = self.bake_from_multiview(multiviews,
                                                  selected_camera_elevs, selected_camera_azims, selected_view_weights,
                                                  method=self.config.merge_method)
 
+        if _dbg:
+            try:
+                _t = texture.detach().cpu().float()
+                if _t.ndim == 3 and _t.shape[0] == 3:
+                    _t = _t.permute(1, 2, 0)
+                Image.fromarray((_t.clamp(0, 1) * 255).byte().numpy()).save(os.path.join(_dbg, "baked_pre_inpaint.png"))
+                _m = (mask.detach().cpu().float().squeeze() * 255).clamp(0, 255).byte().numpy()
+                Image.fromarray(_m).save(os.path.join(_dbg, "bake_trust_mask.png"))
+            except Exception as _e:
+                print(f"[paint] debug save failed: {_e}", file=sys.stderr, flush=True)
         mask_np = (mask.squeeze(-1).cpu().numpy() * 255).astype(np.uint8)
 
         print("[paint] inpainting...", file=sys.stderr, flush=True)

@@ -89,7 +89,11 @@ class Multiview_Diffusion_Net():
         position_image = [[control_images[i + num_view] for i in range(num_view)]]
 
         camera_info_gen = [camera_info]
-        camera_info_ref = [[0]]
+        # One embedding slot per reference image (table reserves 5 ref slots
+        # before the generated-camera range). Upstream tagged every ref
+        # with slot 0, so extra views were indistinguishable to the model
+        # and backs/lefts came out untextured.
+        camera_info_ref = [list(range(len(input_images)))]
         kwargs['width'] = self.view_size
         kwargs['height'] = self.view_size
         kwargs['num_in_batch'] = num_view
