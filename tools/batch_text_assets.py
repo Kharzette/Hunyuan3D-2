@@ -21,7 +21,7 @@ Example spec:
 Settings (with defaults): steps=10 (shape inference steps),
 text_steps=25, octree_resolution=256, target_faces=10000 (export;
 0 = no reduction), seed=0 (asset i uses seed+i), guidance_scale=5.0,
-num_chunks=200000.
+num_chunks=8000.
 
 Each asset gets a folder <out-dir>/NNN_<slug>/ with its intermediates
 and final textured_mesh.<format>; finished files are also copied to
@@ -51,7 +51,7 @@ DEFAULTS = {
     'target_faces': 10000,
     'seed': 0,
     'guidance_scale': 5.0,
-    'num_chunks': 200000,
+    'num_chunks': 8000,  # the UI slider default; large values OOM small cards at mesh decode
 }
 INT_KEYS = {'steps', 'text_steps', 'octree_resolution', 'target_faces', 'seed', 'num_chunks'}
 
