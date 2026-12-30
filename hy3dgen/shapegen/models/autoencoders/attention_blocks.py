@@ -24,7 +24,9 @@ from torch import Tensor
 from .attention_processors import CrossAttentionProcessor
 from ...utils import logger
 
-scaled_dot_product_attention = nn.functional.scaled_dot_product_attention
+# Fork change: select attention precision before optional SageAttention.
+from ..shape_attention import scaled_dot_product_attention
+
 
 if os.environ.get('USE_SAGEATTN', '0') == '1':
     try:

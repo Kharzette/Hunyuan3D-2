@@ -6,7 +6,22 @@ Tencent Hunyuan 3D 2.0 Works; see [NOTICE](NOTICE). Files changed
 relative to upstream are listed here, per the license requirement
 that modified files carry prominent change notices.
 
+## Shape attention precision
+
+The default `HY3D_FP32_ATTENTION=auto` runs FP16 shape attention in FP32
+on CUDA compute capability 6.1 (including the GTX 1080 Ti). Set it to
+`0` for the original PyTorch path or `1` to try FP32 attention on other
+CUDA cards, including Maxwell. Set before launching the UI or batch job.
+Test a single mesh first on small GPUs. Extra temporary buffers can
+increase peak VRAM. Lower num_chunks if decoding runs out of memory.
+Explicit SageAttention settings take precedence. Texture generation is unchanged.
+
 ## Changed files
+
+- `hy3dgen/shapegen/models/shape_attention.py`: new precision helper.
+- `hy3dgen/shapegen/models/denoisers/hunyuan3ddit.py` and
+  `hy3dgen/shapegen/models/autoencoders/{attention_blocks,attention_processors}.py`:
+  use the shared precision helper for PyTorch attention.
 
 - `gradio_app.py`: modified. UI only; loads no models (see "Design").
 - `gradio_texture_app.py`: new in this fork. Thin wrapper that opens only the
