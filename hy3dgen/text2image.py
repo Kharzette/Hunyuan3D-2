@@ -19,6 +19,47 @@ import numpy as np
 import torch
 from diffusers import AutoPipelineForText2Image
 
+from .attention_precision import attention_mode, use_fp32_attention
+
+
+# Fork change: scope the precision override to this thread and pipeline call.
+# Diffusers swaps its attention processors during PAG, so replacing a processor
+# at load time would miss some blocks.
+class _TextAttention(torch.overrides.TorchFunctionMode):
+    def __init__(self, small=False):
+        super().__init__()
+        self.small = small
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.nn.functional.scaled_dot_product_attention and len(args) == 3:
+            q, k, v = args
+            # HunyuanDiT-v1.1 uses 88 channels per head. Leave the text
+            # encoders, pooler, VAE and any masked attention alone.
+            if (q.is_cuda and q.ndim == 4 and q.shape[-1] == 88
+                    and q.dtype == k.dtype == v.dtype == torch.float16
+                    and kwargs.get("attn_mask") is None and not kwargs.get("dropout_p")):
+                with torch.autocast("cuda", enabled=False):
+                    if self.small:
+                        # Limit scratch space on 4 GB cards, including when
+                        # PyTorch materializes the attention score matrix.
+                        out = torch.empty_like(q)
+                        for b in range(q.shape[0]):
+                            for h in range(0, q.shape[1], 4):
+                                idx = (slice(b, b + 1), slice(h, h + 4))
+                                out[idx] = func(q[idx].float(), k[idx].float(), v[idx].float(), **kwargs)
+                        return out
+                    return func(q.float(), k.float(), v.float(), **kwargs).to(q.dtype)
+        return func(*args, **kwargs)
+
+
+def _text_attention(device):
+    from contextlib import nullcontext
+    mode = attention_mode("HY3D_TEXT_FP32_ATTENTION")
+    if not use_fp32_attention(mode, device):
+        return nullcontext()
+    return _TextAttention(small=torch.cuda.get_device_properties(device).total_memory < 8e9)
+
 
 def seed_everything(seed):
     random.seed(seed)
@@ -87,14 +128,15 @@ class HunyuanDiTPipeline:
         seed_everything(seed)
         generator = torch.Generator(device=self._gen_device())
         generator = generator.manual_seed(int(seed))
-        out_img = self.pipe(
-            prompt=prompt[:60] + self.pos_txt,
-            negative_prompt=self.neg_txt,
-            num_inference_steps=int(steps),
-            pag_scale=1.3,
-            width=1024,
-            height=1024,
-            generator=generator,
-            return_dict=False
-        )[0][0]
+        with _text_attention(self._gen_device()):
+            out_img = self.pipe(
+                prompt=prompt[:60] + self.pos_txt,
+                negative_prompt=self.neg_txt,
+                num_inference_steps=int(steps),
+                pag_scale=1.3,
+                width=1024,
+                height=1024,
+                generator=generator,
+                return_dict=False
+            )[0][0]
         return out_img

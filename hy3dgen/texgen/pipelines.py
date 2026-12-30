@@ -22,6 +22,7 @@ from PIL import Image
 from typing import List, Union, Optional
 
 
+from ..attention_precision import attention_mode, use_fp32_attention
 from .differentiable_renderer.mesh_render import MeshRender
 from .utils.dehighlight_utils import Light_Shadow_Remover
 from .utils.multiview_utils import Multiview_Diffusion_Net
@@ -29,6 +30,63 @@ from .utils.imagesuper_utils import Image_Super_Net
 from .utils.uv_warp_utils import mesh_uv_wrap
 
 logger = logging.getLogger(__name__)
+
+# Fork change: keep the precision override local to paint inference. In
+# particular, leave masked Turbo attention and other worker stages alone.
+class _PaintAttention(torch.overrides.TorchFunctionMode):
+    def __init__(self, small):
+        super().__init__()
+        self.small = small
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.nn.functional.scaled_dot_product_attention and len(args) == 3:
+            q, k, v = args
+            if (q.is_cuda and q.ndim == 4 and q.shape[-1] == 64
+                    and q.dtype == k.dtype == v.dtype == torch.float16
+                    and k.shape == v.shape and q.shape[:2] == k.shape[:2]
+                    and kwargs.get('attn_mask') is None
+                    and not kwargs.get('dropout_p') and not kwargs.get('is_causal')):
+                with torch.autocast("cuda", enabled=False):
+                    if not self.small:
+                        return func(q.float(), k.float(), v.float(), **kwargs).to(q.dtype)
+                    # Six 512px views can give 24,576 keys. Split heads and
+                    # queries, never keys, so every softmax sees the full view.
+                    out = torch.empty_like(q)
+                    for b in range(q.shape[0]):
+                        for h in range(0, q.shape[1], 4):
+                            idx = (slice(b, b + 1), slice(h, h + 4))
+                            queries, keys, values = (t[idx].float() for t in (q, k, v))
+                            rows = _paint_query_rows(queries, keys, values)
+                            for start in range(0, q.shape[-2], rows):
+                                part = slice(start, start + rows)
+                                out[idx + (part,)] = func(queries[:, :, part], keys, values, **kwargs)
+                    return out
+        return func(*args, **kwargs)
+
+
+def _paint_query_rows(q, k, v):
+    # With a tiled kernel no full score matrix is allocated. Otherwise cap
+    # each FP32 score matrix at 32 MiB, also on older versions of PyTorch.
+    rows = max(1, (8 * 1024**2) // (q.shape[1] * k.shape[-2]))
+    if rows < q.shape[-2]:
+        cuda = torch.backends.cuda
+        try:
+            params = cuda.SDPAParams(q, k, v, None, 0.0, False, False)
+            if cuda.can_use_efficient_attention(params):
+                return q.shape[-2]
+        except (AttributeError, TypeError):
+            pass
+    return rows
+
+
+def _paint_attention():
+    from contextlib import nullcontext
+    mode = attention_mode("HY3D_PAINT_FP32_ATTENTION")
+    if not use_fp32_attention(mode, "cuda"):
+        return nullcontext()
+    return _PaintAttention(small=torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory < 8e9)
+
 
 def _maybe_disable_cudnn(cpu_offload):
     """cuDNN 9 (bundled with torch 2.6) ships no convolution engines for
@@ -249,7 +307,8 @@ class Hunyuan3DPaintPipeline:
         images_prompt = [self.recenter_image(image_prompt) for image_prompt in images_prompt]
 
         print(f"[paint] delighting {len(images_prompt)} prompt image(s)...", file=sys.stderr, flush=True)
-        images_prompt = [self.models['delight_model'](image_prompt) for image_prompt in images_prompt]
+        with _paint_attention():
+            images_prompt = [self.models['delight_model'](image_prompt) for image_prompt in images_prompt]
         # Debug dump (env-gated): inspect delight / generated views / bake.
         _dbg = os.environ.get("HUNYUAN_PAINT_DEBUG_DIR")
         if _dbg:
@@ -277,7 +336,8 @@ class Hunyuan3DPaintPipeline:
             elev] + {-20: 0, 0: 12, 20: 24, -90: 36, 90: 40}[elev] for azim, elev in
                        zip(selected_camera_azims, selected_camera_elevs)]
         print("[paint] multiview diffusion...", file=sys.stderr, flush=True)
-        multiviews = self.models['multiview_model'](images_prompt, normal_maps + position_maps, camera_info)
+        with _paint_attention():
+            multiviews = self.models['multiview_model'](images_prompt, normal_maps + position_maps, camera_info)
 
         for i in range(len(multiviews)):
             # multiviews[i] = self.models['super_model'](multiviews[i])

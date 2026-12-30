@@ -6,18 +6,31 @@ Tencent Hunyuan 3D 2.0 Works; see [NOTICE](NOTICE). Files changed
 relative to upstream are listed here, per the license requirement
 that modified files carry prominent change notices.
 
-## Shape attention precision
+## Attention precision
 
-The default `HY3D_FP32_ATTENTION=auto` runs FP16 shape attention in FP32
-on CUDA compute capability 6.1 (including the GTX 1080 Ti). Set it to
-`0` for the original PyTorch path or `1` to try FP32 attention on other
-CUDA cards, including Maxwell. Set before launching the UI or batch job.
-Test a single mesh first on small GPUs. Extra temporary buffers can
-increase peak VRAM. Lower num_chunks if decoding runs out of memory.
-Explicit SageAttention settings take precedence. Texture generation is unchanged.
+New workers automatically run selected FP16 attention operations in FP32 on
+NVIDIA Maxwell and Pascal GPUs (CUDA compute capability 5.x and 6.x).
+The default on other devices is unchanged. Model weights stay in FP16.
+Each stage has an independent environment variable. Set it before launch to
+`auto` (default), `0` (original behavior), or `1` (force on CUDA).
+
+| Stage | Variable | Scope |
+| --- | --- | --- |
+| Shape | `HY3D_FP32_ATTENTION` | Denoiser and VAE. Explicit SageAttention takes precedence. |
+| Text to image | `HY3D_TEXT_FP32_ATTENTION` | Unmasked HunyuanDiT v1.1 attention with 88 channels per head |
+| Texture | `HY3D_PAINT_FP32_ATTENTION` | Unmasked 64-channel attention during lighting removal and multiview painting |
+
+On cards under 8 GB, text and paint split work by batch and head.
+Paint also splits queries when the efficient kernel is unavailable.
+Temporary buffers can increase peak VRAM. Lower `num_chunks` for shape
+decoding if needed. Numerical differences can affect the final asset.
+To compare timings, use the same prompt, seed, resolution and steps in
+fresh output directories and inspect the stages in `batch_summary.json`.
 
 ## Changed files
 
+- `hy3dgen/attention_precision.py`: shared GPU detection and stage overrides.
+- `hy3dgen/text2image.py` and `hy3dgen/texgen/pipelines.py`: scoped FP32 attention.
 - `hy3dgen/shapegen/models/shape_attention.py`: new precision helper.
 - `hy3dgen/shapegen/models/denoisers/hunyuan3ddit.py` and
   `hy3dgen/shapegen/models/autoencoders/{attention_blocks,attention_processors}.py`:
